@@ -7,9 +7,9 @@
   "official_badge": "星算官方",
   "auth": "oauth",
   "icon_url": "/images/desktop/xsai-image-skill.png",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "repository": "ly1713/xsai-image-skill",
-  "git_ref": "v1.4.1",
+  "git_ref": "v1.4.2",
   "install_payload": {
     "repo": "ly1713/xsai-image-skill",
     "path": ".",

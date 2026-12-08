@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.2 - 2026-12-09
+
+- `npm test` 改成显式文件路径 `node --test test/cli-contract.test.mjs`。原来的
+  `node --test test/` 在 Windows 上会把 `test` 当成模块名去 resolve，直接报
+  `Cannot find module ...\test` —— 技能本身在 Windows 上已经能用了，但开发者照着
+  README 跑测试会以为代码坏了。
+- 本次无行为变更，脚本逻辑与 1.4.1 完全一致。
+
 ## 1.4.1 - 2026-12-09
 
 - **修掉含空格、中文安装路径下技能静默失效**：入口判断用的是 `file://${process.argv[1]}`，

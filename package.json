@@ -1,6 +1,6 @@
 {
   "name": "@xingsuan/xsai-image-skill",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "private": false,
   "type": "module",
   "description": "星算外部生图 Skill：设备授权、模型画像与图片生成/编辑。",
@@ -15,6 +15,6 @@
     "repositorySlug": "ly1713/xsai-image-skill"
   },
   "scripts": {
-    "test": "node --test test/"
+    "test": "node --test test/cli-contract.test.mjs"
   }
 }
