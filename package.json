@@ -1,6 +1,6 @@
 {
   "name": "@xingsuan/xsai-image-skill",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": false,
   "type": "module",
   "description": "星算外部生图 Skill：设备授权、模型画像与图片生成/编辑。",
