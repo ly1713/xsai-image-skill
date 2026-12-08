@@ -39,3 +39,19 @@ Shared suite OAuth runtime, one shared permission grant, and crash-safe refresh 
 - 首次发布独立 GitHub 仓库版本。
 - 支持设备授权、GPT/Gemini/Grok 路由、生成、编辑、查询和下载。
 - 内置 runtime 与图片模型画像。
+
+## 未发布（fix/entry-guard-and-flags）
+
+- **修掉含空格、中文安装路径下技能静默失效**：入口判断用的是 `file://${process.argv[1]}`，
+  含空格时 `import.meta.url` 是百分号编码的 `%20`，两者永不相等，`main()` 一行不执行、
+  退出码还是 0。Windows 上 `C:\...` 与 `file:///C:/...` 同样不相等，按此推理该技能在 Windows
+  上完全不可用。改用 `pathToFileURL(process.argv[1]).href`，与 `xsai-search` 保持一致。
+- **布尔标志不再把字符串当布尔值**：`--wait=false` / `--async=false` 以前走 `--x=y` 通用分支，
+  存进去的 `"false"` 在 JS 里是真值，等于「写 false 反而开启」。现在只接受
+  `true/false/1/0/yes/no/on/off`，其它值直接报 `invalid_request`。
+- **`--n` 参加本地整数校验**：以前 `--n abc` 会得到 `NaN`、被 JSON 序列化成 `null` 发给服务端，
+  `--n 2.5` 原样接受。张数直接决定扣费，现在要求 1～8 的整数。
+- **补上 `--async` 的文档**：它是唯一能绕开同步接口 30 秒整体超时的路径，但此前完全没写进
+  SKILL.md，遇到 `timeout` 的 Agent 无从得知。同时说明 `auth login` 会输出两行 JSON（文档原先
+  写「一行」）。
+- 新增 `test/cli-contract.test.mjs`（8 个用例），锁住以上行为；`npm test` 可直接复跑。

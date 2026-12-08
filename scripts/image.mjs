@@ -2,7 +2,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createExternalSkillRuntime } from "../runtime/runtime.mjs";
 
 const CLIENT_ID = "xsai-external-skills";
@@ -37,16 +37,33 @@ const {
   login
 } = runtime;
 
+const BOOLEAN_FLAGS = new Set(["wait", "no-open", "async"]);
+// 布尔标志只认 true/false 这类字面量。以前 `--wait=false` 走通用 `--x=y` 分支，
+// 存进去的是字符串 "false"（真值），等于「写 false 反而开启」。
+const FALSE_LITERALS = new Set(["false", "0", "no", "off"]);
+const TRUE_LITERALS = new Set(["true", "1", "yes", "on"]);
+function booleanValue(raw, flag) {
+  const text = String(raw).trim().toLowerCase();
+  if (TRUE_LITERALS.has(text)) return true;
+  if (FALSE_LITERALS.has(text)) return false;
+  throw Object.assign(new Error(`--${flag} 只接受 true/false，收到 ${JSON.stringify(raw)}`), { code: "invalid_request" });
+}
 function parseImageArgs(argv) {
   const args = { _: [] };
   for (let i = 0; i < argv.length; i += 1) {
     const token = String(argv[i]);
     if (!token.startsWith("--")) { args._.push(token); continue; }
     const body = token.slice(2);
-    if (body === "wait" || body === "no-open") { args[body] = true; continue; }
     const equal = body.indexOf("=");
-    if (equal >= 0) { args[body.slice(0, equal)] = body.slice(equal + 1); continue; }
-    args[body] = argv[i + 1] && !String(argv[i + 1]).startsWith("--") ? argv[++i] : true;
+    const name = equal >= 0 ? body.slice(0, equal) : body;
+    if (BOOLEAN_FLAGS.has(name)) {
+      if (equal >= 0) { args[name] = booleanValue(body.slice(equal + 1), name); continue; }
+      const next = argv[i + 1] === undefined ? undefined : String(argv[i + 1]).trim().toLowerCase();
+      if (next !== undefined && (TRUE_LITERALS.has(next) || FALSE_LITERALS.has(next))) { args[name] = booleanValue(argv[++i], name); continue; }
+      args[name] = true; continue;
+    }
+    if (equal >= 0) { args[name] = body.slice(equal + 1); continue; }
+    args[name] = argv[i + 1] && !String(argv[i + 1]).startsWith("--") ? argv[++i] : true;
   }
   args.command = args._[0] || "help";
   args.subcommand = args._[1] || "";
@@ -78,7 +95,14 @@ function buildImageRequest(args, { profiles = [] } = {}) {
   if (Object.hasOwn(args, "api-key") || Object.hasOwn(args, "api_key") || Object.hasOwn(args, "group-id") || Object.hasOwn(args, "provider-id")) {
     throw Object.assign(new Error("外部 Skill 不接受内部凭据或路由参数"), { code: "unsupported_option" });
   }
-  const count = Math.max(1, Math.min(8, Number(args.n || 1)));
+  // --n 以前是 Math.max(1, Math.min(8, Number(...)))：传 "abc" 得到 NaN，会被 JSON
+  // 序列化成 null 发给服务端；传 2.5 原样接受。张数直接关系到扣费，必须在本地校验。
+  const rawCount = args.n === undefined || args.n === true ? 1 : args.n;
+  const parsedCount = Number(rawCount);
+  if (!Number.isInteger(parsedCount) || parsedCount < 1 || parsedCount > 8) {
+    throw Object.assign(new Error(`--n 必须是 1～8 的整数，收到 ${JSON.stringify(args.n)}`), { code: "invalid_request" });
+  }
+  const count = parsedCount;
   const choice = chooseImageModel({ prompt, model: args.model });
   const profile = profileFor(profiles, choice.model);
   const body = { model: choice.model, prompt: promptForModel(prompt, profile), n: count };
@@ -153,7 +177,17 @@ async function main(argv = process.argv.slice(2), fetchImpl = globalThis.fetch) 
 
 export { apiRequest, buildImageRequest, chooseImageModel, normalizeImageError, parseImageArgs, main };
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+// 入口判断必须走 pathToFileURL：`file://${process.argv[1]}` 只在「纯 ASCII、无空格、
+// POSIX 绝对路径」下才碰巧成立。含空格或中文时 import.meta.url 是百分号编码的
+// (%20)，Windows 上 argv[1] 是 C:\... 而 import.meta.url 是 file:///C:/... ——
+// 两种情况都不相等，main() 一行不执行、退出码还是 0，技能表现为「静默失效」。
+function isDirectRun() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try { return import.meta.url === pathToFileURL(entry).href; } catch { return false; }
+}
+
+if (isDirectRun()) {
   main().then((result) => process.stdout.write(`${JSON.stringify(result)}\n`)).catch((error) => {
     process.stderr.write(`${JSON.stringify(normalizeImageError(error))}\n`);
     process.exitCode = 1;

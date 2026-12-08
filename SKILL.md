@@ -22,13 +22,21 @@ node scripts/image.mjs auth login --scope media.list_models,media.read_capabilit
 node scripts/image.mjs auth status
 node scripts/image.mjs auth logout
 node scripts/image.mjs models
-node scripts/image.mjs generate --prompt "..." [--model MODEL] [--n 1]
+node scripts/image.mjs generate --prompt "..." [--model MODEL] [--n 1] [--async]
 node scripts/image.mjs edit --input ./source.png --prompt "..." [--mask ./mask.png]
 node scripts/image.mjs job JOB_ID
 node scripts/image.mjs download JOB_ID --output ./result.png
 ```
 
-所有命令输出一行稳定 JSON。`auth login` 会返回验证地址和用户码；用户在浏览器完成批准后，命令才会领取 Token。
+除 `auth login` 外，命令输出一行稳定 JSON。`auth login` 会先输出一行 `awaiting_browser`（验证地址与用户码），
+用户在浏览器批准后再输出一行 `authorized`。把验证地址和用户码原样展示给用户，等用户完成批准。
+
+`generate` 默认走同步接口，请求整体 30 秒超时。写实类模型出图常超过这个时间，遇到 `timeout` 时改用
+`--async` 走异步任务接口，拿到 `job_id` 后用 `job` 查询、`download` 取回，不要重复提交。
+
+`--n` 取 1～8 的整数，非整数或越界会在本地直接报 `invalid_request`，不会把 `null` 发给服务端
+（张数直接决定扣费，务必先确认）。布尔标志（`--wait` / `--async` / `--no-open`）只接受
+`true`/`false` 一类字面量，`--async=false` 是真的关闭。
 
 ## 未登录与授权失效
 
