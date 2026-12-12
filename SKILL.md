@@ -7,6 +7,8 @@ description: 用户要画图、生成图片、做海报、配图、设计 logo/�
 
 这是面向外部 Agent 的受限 Token 生图工具，不使用长期分组 Key，也不修改桌面端内置技能。所有真实生成都会按星算账户当前模型和分组规则计费。
 
+默认省略 `--model` 或传 `--model auto`。明确指定模型时固定该模型。自动档仅在中转确认选路失败且尚未发出生成请求时尝试同组、不涨价的备选。遇到超时、断线或状态未知，禁止再次创建任务。有任务 ID 时只查询原任务。
+
 ## 安全边界
 
 - 首次使用运行 `node scripts/image.mjs auth login --scope media.list_models,media.read_capabilities`，只读授权可以查看目录。
@@ -31,7 +33,7 @@ node scripts/image.mjs download JOB_ID --output ./result.png
 除 `auth login` 外，命令输出一行稳定 JSON。`auth login` 会先输出一行 `awaiting_browser`（验证地址与用户码），
 用户在浏览器批准后再输出一行 `authorized`。把验证地址和用户码原样展示给用户，等用户完成批准。
 
-`generate` 默认走同步接口，请求整体 30 秒超时。写实类模型出图常超过这个时间，遇到 `timeout` 时改用
+`generate` 默认走同步接口，请求整体 30 秒超时。较慢的模型应在首次提交时就用
 `--async` 走异步任务接口，拿到 `job_id` 后用 `job` 查询、`download` 取回，不要重复提交。
 
 `--n` 取 1～8 的整数，非整数或越界会在本地直接报 `invalid_request`，不会把 `null` 发给服务端

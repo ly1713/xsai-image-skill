@@ -91,3 +91,10 @@ test("模型路由正则保持稳定", () => {
   assert.equal(chooseImageModel({ prompt: "随便来点创意画面" }).model, "grok-imagine-image-2.0");
   assert.equal(chooseImageModel({ prompt: "海报", model: "custom-x" }).model, "custom-x");
 });
+
+test("自动档使用真实首选模型，手动档保持指定值", () => {
+  const prompt = "fixture";
+  assert.equal(buildImageRequest({ prompt, model: "auto" }).model, buildImageRequest({ prompt }).model);
+  assert.notEqual(buildImageRequest({ prompt, model: "auto" }).model, "auto");
+  assert.equal(buildImageRequest({ prompt, model: "manual" }).model, "manual");
+});

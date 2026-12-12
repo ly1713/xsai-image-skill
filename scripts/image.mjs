@@ -71,7 +71,7 @@ function parseImageArgs(argv) {
 }
 
 function chooseImageModel({ prompt = "", model = "" } = {}) {
-  if (model) return { model: String(model), reason: "用户指定模型" };
+  if (model && model !== "auto") return { model: String(model), reason: "用户指定模型" };
   const text = String(prompt).toLowerCase();
   if (/(文字|文本|海报|菜单|logo|标志|排版|infographic|poster|typography|label)/i.test(text)) {
     return { model: "gpt-image-2", reason: "任务包含可读文字或精确排版" };
@@ -155,22 +155,23 @@ async function main(argv = process.argv.slice(2), fetchImpl = globalThis.fetch) 
   if (args.command === "job") return apiRequest(`/v1/images/jobs/${encodeURIComponent(args._[1] || "")}`, { token, fetchImpl });
   if (args.command === "download") return downloadJob(args._[1], args.output, fetchImpl);
   const profiles = await readProfiles();
+  const headers = !args.model || args.model === "auto" ? { "x-xsai-media-routing": "auto" } : {};
   if (args.command === "generate") {
     const request = buildImageRequest(args, { profiles }); delete request._meta;
     const capability = await apiRequest(`/v1/images/capabilities?model=${encodeURIComponent(request.model)}`, { token, fetchImpl });
     if (!Array.isArray(capability?.data) || !capability.data.some((item) => String(item?.id || "") === request.model && item.available !== false)) {
       throw Object.assign(new Error("当前授权下模型不可用"), { code: "model_unavailable" });
     }
-    return apiRequest(args.async ? "/v1/images/jobs" : "/v1/images/generations", { method: "POST", token, body: request, fetchImpl });
+    return apiRequest(args.async ? "/v1/images/jobs" : "/v1/images/generations", { method: "POST", token, headers, body: request, fetchImpl });
   }
   if (args.command === "edit") {
     if (!args.input) throw Object.assign(new Error("编辑需要 --input"), { code: "invalid_request" });
-    const model = args.model || "gpt-image-2";
+    const model = args.model && args.model !== "auto" ? args.model : "gpt-image-2";
     const profile = profileFor(profiles, model);
     const form = new FormData(); form.set("model", model); form.set("prompt", promptForModel(String(args.prompt || ""), profile));
     form.set("image", new Blob([await fs.readFile(path.resolve(args.input))]));
     if (args.mask) form.set("mask", new Blob([await fs.readFile(path.resolve(args.mask))]));
-    return apiRequest("/v1/images/edits", { method: "POST", token, body: form, fetchImpl });
+    return apiRequest("/v1/images/edits", { method: "POST", token, headers, body: form, fetchImpl });
   }
   throw Object.assign(new Error("未知命令"), { code: "invalid_request" });
 }
