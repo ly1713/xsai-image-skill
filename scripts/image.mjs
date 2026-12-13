@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
@@ -162,6 +163,7 @@ async function main(argv = process.argv.slice(2), fetchImpl = globalThis.fetch) 
     if (!Array.isArray(capability?.data) || !capability.data.some((item) => String(item?.id || "") === request.model && item.available !== false)) {
       throw Object.assign(new Error("当前授权下模型不可用"), { code: "model_unavailable" });
     }
+    if (args.async) headers["Idempotency-Key"] = randomUUID();
     return apiRequest(args.async ? "/v1/images/jobs" : "/v1/images/generations", { method: "POST", token, headers, body: request, fetchImpl });
   }
   if (args.command === "edit") {
