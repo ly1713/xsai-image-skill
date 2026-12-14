@@ -19,6 +19,8 @@ import { createExternalSkillRuntime } from "../runtime/runtime.mjs";
 
 const CLIENT_ID = "xsai-external-skills";
 const CONSUMER_CLIENT_ID = "xsai-image-skill";
+const SKILL_VERSION = "1.5.1";
+const SKILL_REPOSITORY = "ly1713/xsai-image-skill";
 const DEFAULT_BASE_URL = process.env.XSAI_IMAGE_BASE_URL || "https://api.xsai5.xyz";
 const DEFAULT_AUTH_BASE_URL = process.env.XSAI_IMAGE_AUTH_BASE_URL || "https://xsai5.xyz";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -32,6 +34,9 @@ const runtime = createExternalSkillRuntime({
   clientId: CLIENT_ID,
   consumerClientId: CONSUMER_CLIENT_ID,
   cliCommand: "node scripts/image.mjs",
+  skillId: "xsai-image-skill",
+  skillVersion: SKILL_VERSION,
+  skillRepository: SKILL_REPOSITORY,
   defaultBaseUrl: DEFAULT_BASE_URL,
   defaultAuthBaseUrl: DEFAULT_AUTH_BASE_URL,
   // 安装器写下的「客户端当时连的那对地址」就在技能根目录里。授权状态目录按这对
@@ -447,10 +452,10 @@ async function main(argv = process.argv.slice(2), fetchImpl = globalThis.fetch) 
       publicOnly: true,
       modelFilter: args.model || args._[1] || ""
     });
-    if (args.format === "table" || args.table === true) {
-      return { _rawText: formatCapabilitiesTable(catalog) };
-    }
-    return catalog;
+    const output = (args.format === "table" || args.table === true)
+      ? { _rawText: formatCapabilitiesTable(catalog) }
+      : catalog;
+    return runtime.attachUpdateNotice(output, { fetchImpl });
   }
 
   const state = await readState();
@@ -464,10 +469,10 @@ async function main(argv = process.argv.slice(2), fetchImpl = globalThis.fetch) 
       publicOnly: false,
       modelFilter: args.model || args._[1] || ""
     });
-    if (args.format === "table" || args.table === true) {
-      return { _rawText: formatCapabilitiesTable(catalog) };
-    }
-    return catalog;
+    const output = (args.format === "table" || args.table === true)
+      ? { _rawText: formatCapabilitiesTable(catalog) }
+      : catalog;
+    return runtime.attachUpdateNotice(output, { fetchImpl });
   }
 
   if (args.command === "job") return apiRequest(`/v1/images/jobs/${encodeURIComponent(args._[1] || "")}`, { token, fetchImpl });
@@ -550,6 +555,7 @@ async function main(argv = process.argv.slice(2), fetchImpl = globalThis.fetch) 
 }
 
 export {
+  SKILL_VERSION,
   apiRequest,
   buildImageRequest,
   chooseImageModel,

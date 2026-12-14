@@ -55,6 +55,28 @@ const TRANSIENT_POLL_CODES = new Set([
   "http_504"
 ]);
 
+export function parseSemver(value) {
+  const cleaned = String(value || "").trim().replace(/^v/i, "").replace(/[-+].*$/, "");
+  if (!cleaned) return null;
+  const parts = cleaned.split(".");
+  if (parts.length < 2 || parts.length > 4) return null;
+  const numbers = parts.map((part) => (/^\d+$/.test(part) ? Number(part) : NaN));
+  return numbers.every((num) => Number.isInteger(num) && num >= 0) ? numbers : null;
+}
+
+export function isNewerVersion(latest, current) {
+  const left = parseSemver(latest);
+  const right = parseSemver(current);
+  if (!left || !right) return false;
+  const len = Math.max(left.length, right.length);
+  for (let i = 0; i < len; i += 1) {
+    const a = left[i] ?? 0;
+    const b = right[i] ?? 0;
+    if (a !== b) return a > b;
+  }
+  return false;
+}
+
 export function parseScopes(raw) {
   const parts = Array.isArray(raw)
     ? raw.flatMap((item) => String(item || "").split(/[\s,]+/))
@@ -152,6 +174,11 @@ export function createExternalSkillRuntime({
   clientId,
   consumerClientId = clientId,
   cliCommand = "xsai-skill",
+  skillId = "",
+  skillVersion = "",
+  skillRepository = "",
+  updateCheckTtlMs = 24 * 60 * 60 * 1000,
+  updateCheckTimeoutMs = 1500,
   defaultBaseUrl,
   defaultAuthBaseUrl = defaultBaseUrl,
   configDir,
@@ -178,6 +205,7 @@ export function createExternalSkillRuntime({
   const statePath = () => path.join(stateDir(), "auth.json");
   const lockPath = () => path.join(stateDir(), ".auth.lock");
   const loginLockPath = () => path.join(stateDir(), ".login.lock");
+  const updateCachePath = () => path.join(stateDir(), "update-check.json");
   let cachedAccessToken = null;
   let cachedAccessExpiresAt = 0;
   let cachedStateKey = null;
@@ -694,10 +722,120 @@ export function createExternalSkillRuntime({
     };
   }
 
+  function buildUpdateNotice(latestVersion) {
+    const cleanLatest = String(latestVersion || "").trim().replace(/^v/i, "");
+    if (!isNewerVersion(cleanLatest, skillVersion)) return null;
+    return {
+      current_version: skillVersion,
+      latest_version: cleanLatest,
+      release_url: skillRepository
+        ? `https://github.com/${skillRepository}/releases/tag/v${cleanLatest}`
+        : `${configuredAuthBaseUrl}/plugin/${encodeURIComponent(skillId)}`,
+      upgrade_hint: "可在星算助手「已安装技能」一键更新，或从星算官方仓库更新技能文件。"
+    };
+  }
+
+  async function readUpdateCache() {
+    try {
+      const parsed = JSON.parse(await fs.readFile(updateCachePath(), "utf8"));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  async function writeUpdateCache(cache) {
+    const target = updateCachePath();
+    const temporary = `${target}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+    let renamed = false;
+    try {
+      await fs.mkdir(stateDir(), { recursive: true, mode: 0o700 });
+      await fs.writeFile(temporary, `${JSON.stringify(cache)}\n`, { mode: 0o600 });
+      await fs.chmod(temporary, 0o600);
+      await fs.rename(temporary, target);
+      renamed = true;
+      await fs.chmod(target, 0o600);
+    } catch {
+      // 缓存写盘失败绝不影响主流程
+    } finally {
+      if (!renamed) await fs.rm(temporary, { force: true }).catch(() => {});
+    }
+  }
+
+  async function checkForUpdate({ fetchImpl = globalThis.fetch, force = false } = {}) {
+    if (!skillId || !skillVersion || /^(1|true|yes|on)$/i.test(String(process.env.XSAI_DISABLE_UPDATE_CHECK || "").trim())) {
+      return null;
+    }
+    const existingCache = await readUpdateCache();
+    const cachedEntry = existingCache?.[skillId];
+    if (!force && cachedEntry && typeof cachedEntry === "object") {
+      const checkedAt = Number(cachedEntry.checked_at);
+      const currentTime = now();
+      if (Number.isFinite(checkedAt) && currentTime >= checkedAt && currentTime - checkedAt < updateCheckTtlMs) {
+        return buildUpdateNotice(cachedEntry.latest_version);
+      }
+    }
+    const controller = new AbortController();
+    const waitMs = Math.max(100, Number(updateCheckTimeoutMs) || 1500);
+    let timer;
+    try {
+      const response = await Promise.race([
+        fetchImpl(endpoint(configuredAuthBaseUrl, "/api/desktop/v1/plugins/check-updates"), {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json"
+          },
+          redirect: "error",
+          signal: controller.signal,
+          body: JSON.stringify({
+            installed: [{ plugin_id: skillId, version: skillVersion }]
+          })
+        }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new Error("update_check_timeout"));
+          }, waitMs);
+          timer.unref?.();
+        })
+      ]);
+      if (!response?.ok) return null;
+      const data = await response.json().catch(() => null);
+      if (!data || !Array.isArray(data.updates)) return null;
+      const match = data.updates.find((item) => String(item?.plugin_id || "") === skillId);
+      const latestVersion = String(match?.latest_version || skillVersion).trim();
+      await writeUpdateCache({
+        ...existingCache,
+        [skillId]: { checked_at: now(), latest_version: latestVersion }
+      });
+      return buildUpdateNotice(latestVersion);
+    } catch {
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function attachUpdateNotice(result, { fetchImpl = globalThis.fetch, force = false } = {}) {
+    if (!force && fetchImpl !== globalThis.fetch) return result;
+    const notice = await checkForUpdate({ fetchImpl, force });
+    if (!notice) return result;
+    if (result && typeof result === "object" && typeof result._rawText === "string") {
+      const line = `\n> 💡 提示：${skillId} 有新版本 v${notice.latest_version}（当前 v${notice.current_version}），${notice.upgrade_hint} 更新说明：${notice.release_url}\n`;
+      const base = result._rawText.endsWith("\n") ? result._rawText : `${result._rawText}\n`;
+      return { ...result, _rawText: `${base}${line}` };
+    }
+    if (result && typeof result === "object" && !Array.isArray(result)) {
+      return { ...result, update_notice: notice };
+    }
+    return result;
+  }
+
   async function handleAuthCommand(args = {}, fetchImpl = globalThis.fetch) {
     const sub = String(args.subcommand || "").trim().toLowerCase();
     if (sub === "login") return login(args, fetchImpl);
-    if (sub === "status") return getAuthStatus();
+    if (sub === "status") return attachUpdateNotice(await getAuthStatus(), { fetchImpl });
     if (sub === "logout") {
       await removeState();
       return { status: "signed_out" };
@@ -733,6 +871,7 @@ export function createExternalSkillRuntime({
     statePath,
     lockPath,
     loginLockPath,
+    updateCachePath,
     // 生效的地址（可能是安装器注入的）。脚本要拼请求 URL 时必须用这两个，
     // 否则会和授权状态目录用的地址不是同一对。
     readState,
@@ -747,6 +886,9 @@ export function createExternalSkillRuntime({
     login,
     getAuthStatus,
     handleAuthCommand,
+    checkForUpdate,
+    attachUpdateNotice,
+    isNewerVersion,
     normalizeAuthError,
     isFatalAuthError,
     isScopeError,

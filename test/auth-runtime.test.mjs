@@ -7,10 +7,11 @@ import { test } from "node:test";
 import {
   createExternalSkillRuntime,
   isFatalAuthError,
+  isNewerVersion,
   isScopeError,
   parseScopes
 } from "../runtime/runtime.mjs";
-import { main as imageMain, normalizeImageError } from "../scripts/image.mjs";
+import { SKILL_VERSION, main as imageMain, normalizeImageError } from "../scripts/image.mjs";
 
 function makeTempDir(prefix = "xsai-image-auth-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -375,7 +376,7 @@ test("downloadFile 双向镜像放行、开发服 HTTP 同源放行、以及 ima
       auth_recovery_required: true,
       scopes: ["media.list_models"]
     }));
-    const badStatus = await imageMain(["auth", "status"]);
+    const badStatus = await withEnv("XSAI_DISABLE_UPDATE_CHECK", "1", () => imageMain(["auth", "status"]));
     assert.equal(badStatus.status, "auth_recovery_required");
 
     fs.writeFileSync(path.join(cliDir, "auth.json"), JSON.stringify({
@@ -406,4 +407,103 @@ test("downloadFile 双向镜像放行、开发服 HTTP 同源放行、以及 ima
 
   fs.rmSync(dir, { recursive: true, force: true });
   fs.rmSync(cliDir, { recursive: true, force: true });
+});
+
+test("命令行 24 小时无感版本提醒：新版提示、表格文本追加、缓存复用、超时静默与开关关闭", async () => {
+  const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
+  const catalog = JSON.parse(fs.readFileSync(path.join(rootDir, "plugin-catalog.json"), "utf8"));
+  assert.equal(SKILL_VERSION, pkg.version);
+  assert.equal(catalog.version, pkg.version);
+  assert.equal(catalog.runtime_version, "0.7.0");
+  assert.equal(isNewerVersion("1.6.0", "1.5.1"), true);
+  assert.equal(isNewerVersion("v1.5.2", "1.5.1"), true);
+  assert.equal(isNewerVersion("1.5.1", "1.5.1"), false);
+  assert.equal(isNewerVersion("1.0.0", "1.5.1"), false);
+
+  const dir = makeTempDir("xsai-img-update-");
+  let clock = 1_700_000_000_000;
+  let calls = 0;
+  const rt = createExternalSkillRuntime({
+    clientId: "xsai-external-skills",
+    consumerClientId: "xsai-image-skill",
+    skillId: "xsai-image-skill",
+    skillVersion: "1.5.1",
+    skillRepository: "ly1713/xsai-image-skill",
+    updateCheckTtlMs: 24 * 60 * 60 * 1000,
+    updateCheckTimeoutMs: 120,
+    defaultBaseUrl: "https://api.xsai5.xyz",
+    defaultAuthBaseUrl: "https://xsai5.xyz",
+    stateEnv: "XSAI_IMAGE_UPDATE_TEST_DIR",
+    stateName: "xsai",
+    now: () => clock
+  });
+
+  await withEnv("XSAI_IMAGE_UPDATE_TEST_DIR", dir, async () => {
+    await withEnv("XSAI_DISABLE_UPDATE_CHECK", undefined, async () => {
+      // 1. 远端有新版时附加 update_notice（JSON 与表格文本两种输出）
+      const newFetch = async (url, init) => {
+        calls += 1;
+        assert.equal(String(url), "https://xsai5.xyz/api/desktop/v1/plugins/check-updates");
+        assert.equal(init.method, "POST");
+        return new Response(JSON.stringify({
+          updates: [{ plugin_id: "xsai-image-skill", current_version: "1.5.1", latest_version: "1.6.0" }]
+        }), { status: 200 });
+      };
+      const attachedJson = await rt.attachUpdateNotice({ models: [] }, { fetchImpl: newFetch, force: true });
+      assert.equal(attachedJson.update_notice.current_version, "1.5.1");
+      assert.equal(attachedJson.update_notice.latest_version, "1.6.0");
+      assert.equal(attachedJson.update_notice.release_url, "https://github.com/ly1713/xsai-image-skill/releases/tag/v1.6.0");
+      assert.equal(calls, 1);
+
+      // 2. 非 force 调用 checkForUpdate 使用 24 小时缓存（0 次网络请求），force 附加表格文本提示
+      const cachedNotice = await rt.checkForUpdate({
+        fetchImpl: async () => { throw new Error("24h 内不应重连网络"); }
+      });
+      assert.equal(cachedNotice.latest_version, "1.6.0");
+
+      const attachedText = await rt.attachUpdateNotice({ _rawText: "| col |\n" }, {
+        force: true,
+        fetchImpl: newFetch
+      });
+      assert.match(attachedText._rawText, /xsai-image-skill 有新版本 v1\.6\.0/);
+
+      // 24 小时内传 custom fetchImpl 且无 force，attachUpdateNotice 默认放行不打扰严格单测 mock
+      const skipped = await rt.attachUpdateNotice({ models: ["a"] }, {
+        fetchImpl: async () => { throw new Error("non-global fetch without force"); }
+      });
+      assert.equal(skipped.update_notice, undefined);
+
+      // 3. 超过 24 小时重新拉取，若远端停留在更旧版本（如 1.0.0）绝不催降级
+      clock += 24 * 60 * 60 * 1000 + 10;
+      const oldRemoteNotice = await rt.checkForUpdate({
+        fetchImpl: async () => new Response(JSON.stringify({
+          updates: [{ plugin_id: "xsai-image-skill", current_version: "1.5.1", latest_version: "1.0.0" }]
+        }), { status: 200 })
+      });
+      assert.equal(oldRemoteNotice, null);
+
+      // 4. force 超时、500、断网静默返回 null，绝不抛异常阻塞主流程
+      const timeoutRes = await rt.checkForUpdate({
+        force: true,
+        fetchImpl: () => new Promise(() => {})
+      });
+      assert.equal(timeoutRes, null);
+      const http500Res = await rt.checkForUpdate({
+        force: true,
+        fetchImpl: async () => new Response("oops", { status: 500 })
+      });
+      assert.equal(http500Res, null);
+
+      // 5. XSAI_DISABLE_UPDATE_CHECK=1 直接跳过检查
+      await withEnv("XSAI_DISABLE_UPDATE_CHECK", "1", async () => {
+        const disabled = await rt.checkForUpdate({
+          force: true,
+          fetchImpl: async () => { throw new Error("disabled"); }
+        });
+        assert.equal(disabled, null);
+      });
+    });
+  });
+  fs.rmSync(dir, { recursive: true, force: true });
 });

@@ -88,3 +88,9 @@ node scripts/image.mjs download JOB_ID --output ./result.png
 ## 费用与结果
 
 生图请求按星算账户当前模型和分组规则计费，不在 Skill 侧重复设置确认开关。结果 URL 是短时、绑定用户和授权 Grant 的签名地址；应立即下载到用户指定目录，不要长期转发 URL。
+
+## 版本更新提示
+
+- 运行 `capabilities`、`models` 或 `auth status` 时，脚本每 24 小时最多静默比对一次星算目录版本（超时 1.5 秒、失败静默跳过，绝不阻塞出图任务）。
+- 若输出包含 `update_notice`（或在 `--format table` 末尾附带更新提示），**先完成用户当前的生图/编辑任务**，再在答复结尾顺带提醒用户有新版及一键更新方式，绝不打断干活，也绝不擅自修改本地脚本。
+- 如需关闭自动检查，可设置环境变量 `XSAI_DISABLE_UPDATE_CHECK=1`。
