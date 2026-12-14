@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.0 - 2026-12-14
+
+- **实时模型与参数同步**：新增 `runtime/catalog.mjs`，合并中转 `/v1/images/capabilities`、`/v1/models` 与主站公开参考 `model-api-reference.txt`/`api-models.txt`，新增 `capabilities` 与 `models --public --format table` 实时参数表，支持家族规则兜底未收录新模型。
+- **官方用法公式与社区实战画像**：`references/model-profiles.json` 升级至 schema v2，覆盖 GPT Image 2/2.5/2.6、Gemini 3.1 Flash Image / Nano Banana、Grok Imagine Image 2.0；`auto` 档动态结合实时能力与画像选模，不再向用户 `prompt` 拼接元指令；新增 `--output-format`、`--input-fidelity`、`--aspect-ratio`、多图 `edit` 与透明/`--mask` 本地校验。
+- **OAuth 授权运行时根源修复**：`runtime/runtime.mjs` 升级至 `0.6.0`（三仓库逐字节一致），支持独立原子锁 `.auth.lock`/`.login.lock` 与死锁回收、`refresh_in_flight` 崩溃恢复保护、跨源防 `refresh_token` 泄露、失效态 `auth login` 单次自动重登、设备轮询瞬断重试、双官方源对称信任、内存缓存状态键校验与 401 清理重试、`download` 单次刷新及统一错误/`scope` 归一化。
+- **自动选路与防重提交**：包含自 1.4.2 以来的自动档选路请求头 `x-xsai-media-routing: auto` 与异步提交幂等键 `Idempotency-Key`。
+- **安装清单与测试**：`plugin-catalog.json` 安装清单新增 `runtime/catalog.mjs`；测试扩展至 `test/cli-contract.test.mjs` 与 `test/auth-runtime.test.mjs`（23 项用例）。
+
 ## 1.4.2 - 2026-12-09
 
 - `npm test` 改成显式文件路径 `node --test test/cli-contract.test.mjs`。原来的
