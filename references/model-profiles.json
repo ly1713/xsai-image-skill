@@ -1,26 +1,403 @@
 {
-  "gpt-image-2": {
-    "media_type": "image",
-    "evidence_level": "documented",
-    "prompt_strategy": "先写清画布用途、主体层级、布局和必须逐字呈现的文字；把文字放在引号中并指定语言，最后再写风格与光线。",
-    "strengths": ["复杂文字与信息图布局", "海报、菜单、UI 和品牌物料", "按区域描述的局部编辑"],
-    "weaknesses": ["不要把透明 PNG 当成已验证能力", "长段落文字仍需逐字检查"],
-    "supported_inputs": ["text", "reference_image", "mask"]
+  "schema_version": 2,
+  "updated_at": "2026-12-14",
+  "models": {
+    "gpt-image-2.6": {
+      "media_type": "image",
+      "display_name": "GPT (图像) 2.6",
+      "provider": "OpenAI",
+      "family": "gpt-image",
+      "evidence_level": "documented",
+      "positioning": "OpenAI 最新生图与编辑旗舰，生成速度比前代快约 50%，复杂商业排版与多轮高保真编辑首选。",
+      "best_for": [
+        "复杂中英文商业海报、菜单、包装与 UI 界面设计",
+        "透明底贴纸、Logo 与图标素材（background=transparent 配 png/webp）",
+        "多参考图融合与高保真图生图局部改图（可调 input_fidelity=high）",
+        "先生成多视角角色设定图，再喂给下游视频模型保持人物一致"
+      ],
+      "avoid_when": [
+        "极低预算批量试错抽草稿（可先用 ¥0.15/张 的 gpt-image-2 或 gemini-3.1-flash-image）",
+        "要求像素级遮罩 mask 局部重绘（星算当前全线图片接口禁止传 mask，传了会报 400）"
+      ],
+      "official_usage_logic": {
+        "prompt_formula": "[背景与画布环境] → [核心主体] → [具体材质与布局细节] → [逐字引号文本与约束]",
+        "key_rules": [
+          "按 OpenAI 官方 Macro-to-Micro（宏到微）顺序写作，把模型当布局设计师下简报，不要堆砌 8k/masterpiece 等空泛词。",
+          "用精确材质词（如 brushed aluminum、matte ceramic、translucent frosted glass）代替笼统的 realistic/shiny。",
+          "需要逐字渲染的标题/文案必须放进引号，并写明摆放位置、字体风格与语言。",
+          "做图生图 edit 时明确对比「哪些元素必须改变」和「哪些元素必须保持不变」。",
+          "透明底 background=transparent 必须配合 output_format=png 或 webp，禁止配 jpeg；不要传 mask。"
+        ]
+      },
+      "community_feedback": {
+        "praised": [
+          "文字排版准确率行业第一梯队，多元素复杂指令不易漏项",
+          "相比 2.0/2.5 延迟明显降低，迭代速度快",
+          "广泛用作 AI 视频管线的角色三视图和分镜首帧生产起点"
+        ],
+        "pitfalls": [
+          "默认画风容易带干净数码光泽（AI Gloss），要胶片/真实纪实感须显式写胶片颗粒、自然不完美光影",
+          "海报上的极小字号长段落或密密麻麻小字仍可能退化成模糊占位线",
+          "严格商业商标/受版权保护形象可能被近似改写"
+        ],
+        "pro_tips": [
+          "改局部不要用 mask，直接传原图并用自然语言写「保留背景和构图不变，只把左侧咖啡杯换成陶瓷马克杯」",
+          "做贴纸或透明图标直接加 --background transparent --output-format png，图生图保原主体加 --input-fidelity high"
+        ]
+      },
+      "routing_signals": {
+        "tier_rank": 100,
+        "supports_text_layout": true,
+        "supports_transparent": true,
+        "supports_edit": true,
+        "supports_photoreal": true,
+        "supports_creative": true,
+        "cost_tier": "standard"
+      },
+      "prompt_strategy": "按「背景与画布用途 → 核心主体 → 材质与布局细节 → 引号逐字文本与保留约束」写作，用具体材质词替代空泛画质词。",
+      "strengths": ["复杂中英文排版与海报/UI", "高保真图生图与多参考融合", "透明底 PNG/WebP", "速度比前代快约 50%"],
+      "weaknesses": ["不支持 mask 像素遮罩", "极小字号长段落需回读核对", "默认偏干净数码质感，胶片感需显式写明"],
+      "supported_inputs": ["text", "reference_image"]
+    },
+    "gpt-image-2.5": {
+      "media_type": "image",
+      "display_name": "GPT (图像) 2.5",
+      "provider": "OpenAI",
+      "family": "gpt-image",
+      "evidence_level": "documented",
+      "positioning": "GPT Image 2.x 稳健高保真版，多轮改图背景伪影更少、风格漂移小。",
+      "best_for": [
+        "多轮连续图生图改稿与电商商品换背景",
+        "已有稳定 2.5 提示词模板的商业海报与信息图",
+        "透明底物料（background=transparent 配 png/webp）"
+      ],
+      "avoid_when": [
+        "同价（¥0.25/张）新建任务一般可直接优先选速度更快的 gpt-image-2.6",
+        "需要低价抽大量草稿（可选 ¥0.15/张 的 gpt-image-2）",
+        "传入 mask 参数（站内全线禁止 mask）"
+      ],
+      "official_usage_logic": {
+        "prompt_formula": "[背景与画布环境] → [核心主体] → [具体材质与布局细节] → [逐字引号文本与约束]",
+        "key_rules": [
+          "遵循宏到微（Macro-to-Micro）分层描述，改图时清晰写出保留部分与修改部分。",
+          "透明底必须搭配 png 或 webp；不传 mask。"
+        ]
+      },
+      "community_feedback": {
+        "praised": [
+          "相比 2.0 大幅减少多轮编辑后的背景噪点和风格漂移",
+          "文字与复杂版式稳定性高，老模板迁移成本低"
+        ],
+        "pitfalls": [
+          "与 2.6 同价位下生成耗时相对较长",
+          "不写材质与光影约束时容易偏“AI 精修质感”"
+        ],
+        "pro_tips": [
+          "保原图商品轮廓或人脸结构时启用 --input-fidelity high"
+        ]
+      },
+      "routing_signals": {
+        "tier_rank": 90,
+        "supports_text_layout": true,
+        "supports_transparent": true,
+        "supports_edit": true,
+        "supports_photoreal": true,
+        "supports_creative": true,
+        "cost_tier": "standard"
+      },
+      "prompt_strategy": "按「背景环境 → 主体 → 材质与布局 → 引号文本与编辑保留约束」分层描述。",
+      "strengths": ["多轮改图背景干净、漂移小", "精确文字与商业版式", "透明底 PNG/WebP"],
+      "weaknesses": ["同价下速度慢于 gpt-image-2.6", "不支持 mask 像素遮罩"],
+      "supported_inputs": ["text", "reference_image"]
+    },
+    "gpt-image-2": {
+      "media_type": "image",
+      "display_name": "GPT (图像) 2",
+      "provider": "OpenAI",
+      "family": "gpt-image",
+      "evidence_level": "documented",
+      "positioning": "高性价比中文商业排版与透明底主力（¥0.15/张，比 2.5/2.6 便宜 40%）。",
+      "best_for": [
+        "性价比优先的中文海报、电商主图、菜单、信息图与 Logo 概念稿",
+        "透明底 PNG/WebP 图标与贴纸素材",
+        "低成本批量产出多组版式供客户比选"
+      ],
+      "avoid_when": [
+        "对最新速度与极致多轮复杂编辑精度要求更高时（选 gpt-image-2.6）",
+        "传入 mask 参数（站内全线禁止 mask）"
+      ],
+      "official_usage_logic": {
+        "prompt_formula": "[画布用途与环境] → [主体层级与布局] → [材质光线] → [引号逐字文本与约束]",
+        "key_rules": [
+          "逐字呈现的中文/英文文本放在引号中并指明区域与语言。",
+          "透明底 background=transparent 须搭配 output_format=png 或 webp。",
+          "不要发送 mask；局部修改在 prompt 中明确要保留的内容。"
+        ]
+      },
+      "community_feedback": {
+        "praised": [
+          "¥0.15/张 的成本下中文商业文字和布局理解依然很稳",
+          "适合作为批量出图和角色设定图的高性价比底座"
+        ],
+        "pitfalls": [
+          "长段落密集小字仍有错字或模糊风险，生成后需回读检查",
+          "多轮改图稳定性略逊于 2.5/2.6"
+        ],
+        "pro_tips": [
+          "先用 gpt-image-2 跑通构图与文案排版，确需精修再切 gpt-image-2.6"
+        ]
+      },
+      "routing_signals": {
+        "tier_rank": 80,
+        "supports_text_layout": true,
+        "supports_transparent": true,
+        "supports_edit": true,
+        "supports_photoreal": true,
+        "supports_creative": true,
+        "cost_tier": "budget"
+      },
+      "prompt_strategy": "先写清画布用途、主体层级、布局和必须逐字呈现的引号文字，最后再写材质、风格与光线。",
+      "strengths": ["高性价比商业排版与中文海报", "透明底 PNG/WebP 素材", "多参考图编辑"],
+      "weaknesses": ["不支持 mask 像素遮罩", "长段落小字需逐字回读检查"],
+      "supported_inputs": ["text", "reference_image"]
+    },
+    "gemini-3.1-flash-image": {
+      "media_type": "image",
+      "display_name": "Gemini 3.1 极速 (图像)",
+      "provider": "Google",
+      "family": "gemini-image",
+      "evidence_level": "documented",
+      "positioning": "Google Nano Banana 2：高性价比极速多模态生图与改图，写实摄影、常识配图与多角色一致性强。",
+      "best_for": [
+        "自然写实场景、商品实拍质感与人像摄影",
+        "多参考图主体/风格融合及连续分镜（可保持最多约 5 个角色一致）",
+        "依赖现实世界常识、地理建筑或科普结构准确性的配图",
+        "无需遮罩的自然语言快速改图与多方向头脑风暴"
+      ],
+      "avoid_when": [
+        "密密麻麻的长文案海报、复杂中文表格排版（文字精度不如 GPT-Image 2.x）",
+        "同时塞入十几个互相冲突的苛刻设计约束（容易语义漂移漏细节）",
+        "需要原生透明背景 PNG（优先用明确标明支持 transparent 的 GPT-Image 系列）"
+      ],
+      "official_usage_logic": {
+        "prompt_formula": "[生成指令] + [主体与动作] + [场景与环境] + [构图/镜头/风格/画幅]",
+        "key_rules": [
+          "按 Google 官方对话式自然语言写法，像给真人设计师口述画面一样写完整句子，不堆砌逗号标签。",
+          "涉及现实建筑、物体结构或科普图解时，直接写清真实世界名称与物理逻辑。",
+          "需要文字时用短句并指定摆放位置，生成后务必检查字形。"
+        ]
+      },
+      "community_feedback": {
+        "praised": [
+          "开发者社区公认“甜点级”主力：极快响应和低价（¥0.15/张）即可拿到接近旗舰级的写实质感",
+          "连续分镜与多角色一致性出色，无遮罩对话改图非常顺手"
+        ],
+        "pitfalls": [
+          "长段文本与复杂中文小字容易出错字",
+          "提示词本身方向不明确时不会自己“补审美”，容易出平庸画面；约束过多会顾此失彼"
+        ],
+        "pro_tips": [
+          "做写实摄影或产品图先描述镜头景别、光线方向和真实环境反射，再写风格",
+          "做视频分镜草图时可用同一批参考图连续生成多镜保持人物一致"
+        ]
+      },
+      "routing_signals": {
+        "tier_rank": 85,
+        "supports_text_layout": false,
+        "supports_transparent": false,
+        "supports_edit": true,
+        "supports_photoreal": true,
+        "supports_creative": true,
+        "cost_tier": "budget"
+      },
+      "prompt_strategy": "用自然对话语言描述主体动作、真实环境、构图镜头与光线；需要文字时仅用短句并指定区域，生成后核对字形。",
+      "strengths": ["写实摄影与自然场景质感", "多参考图融合与多角色分镜一致", "极速低价迭代", "现实常识与图解准确性"],
+      "weaknesses": ["长文案与复杂中文排版不如 GPT-Image", "过多冲突约束易导致细节漂移"],
+      "supported_inputs": ["text", "reference_image"]
+    },
+    "grok-imagine-image-2.0": {
+      "media_type": "image",
+      "display_name": "Grok Imagine Image 2.0",
+      "provider": "xAI",
+      "family": "grok-imagine",
+      "evidence_level": "observed",
+      "positioning": "xAI 创意视觉与强风格探索模型，审查阻力低、迭代快（是否在线以实时能力卡为准）。",
+      "best_for": [
+        "高自由度风格化创意画面、插画与概念艺术探索",
+        "明确写出艺术媒介后的强风格海报（霓虹/街头艺术/复古摄影）",
+        "招牌、短标题等短文本创意融合"
+      ],
+      "avoid_when": [
+        "星算当前未上线或当前账户授权不可用（务必先查实时 capabilities）",
+        "带参考图做编辑时同时强依赖自定义 aspect_ratio（API 实测会按输入图比例覆盖画幅）",
+        "密密麻麻的长文案排版与品牌精细字标"
+      ],
+      "official_usage_logic": {
+        "prompt_formula": "[明确主体与构图] + [显式艺术风格/媒介] + [导演式镜头与布光] + [引号短文字]",
+        "key_rules": [
+          "xAI 模型没有隐藏的默认风格预设，必须把具体风格与媒介（如 oil painting、vintage street photo）显式写进提示词。",
+          "传入参考图时模型进入编辑模式，提示词应写成差异修改指令，且画幅往往跟随输入图。"
+        ]
+      },
+      "community_feedback": {
+        "praised": [
+          "创意自由度高、常规艺术表现不易被误杀",
+          "2.0 代的短文字与标牌拼写准确度比初代显著提升，出图快"
+        ],
+        "pitfalls": [
+          "传入参考图编辑时指定画幅参数可能被输入图覆盖",
+          "中转通道上线状态随站点调整变化，不可当成永远在线的默认兜底"
+        ],
+        "pro_tips": [
+          "调用前先通过 capabilities 确认当前是否可用；把风格词写具体而非只写好看/高级"
+        ]
+      },
+      "routing_signals": {
+        "tier_rank": 70,
+        "supports_text_layout": false,
+        "supports_transparent": false,
+        "supports_edit": true,
+        "supports_photoreal": false,
+        "supports_creative": true,
+        "cost_tier": "standard"
+      },
+      "prompt_strategy": "显式写明主体构图、具体艺术媒介风格、导演式镜头布光与引号短文字；传参考图时写差异编辑指令。",
+      "strengths": ["创意自由度与风格化视觉表现", "短标牌文字与概念探索", "生成响应快"],
+      "weaknesses": ["需以实时能力卡确认当前是否在线", "传参考图编辑时可能按原图比例覆盖画幅"],
+      "supported_inputs": ["text", "reference_image"]
+    }
   },
-  "gemini-3.1-flash-image": {
-    "media_type": "image",
-    "evidence_level": "documented",
-    "prompt_strategy": "先描述主体和真实场景，再给出构图、镜头、材质和光线；需要文字时使用短句并安排在明确区域，生成后必须核对字形。",
-    "strengths": ["自然场景和写实产品图", "多参考图的主体/风格融合", "快速探索多个构图方向"],
-    "weaknesses": ["长文字和精确排版不应作为首选", "复杂局部修改前先保留原图和版本"],
-    "supported_inputs": ["text", "reference_image", "mask"]
-  },
-  "grok-imagine-image-2.0": {
-    "media_type": "image",
-    "evidence_level": "observed",
-    "prompt_strategy": "用自然语言明确主体、动作、环境、镜头和成片气质；涉及文字时给出短而明确的逐字文本，并把可读性列为验收条件。",
-    "strengths": ["自然语言驱动的创意画面", "风格化场景和快速迭代", "短文字元素的画面探索"],
-    "weaknesses": ["星算侧实际可用参数以实时能力卡为准", "长文案、表格和精确品牌字标需要回读检查"],
-    "supported_inputs": ["text", "reference_image"]
-  }
+  "families": [
+    {
+      "family": "OpenAI GPT Image 家族",
+      "pattern": "^gpt-image-",
+      "match_note": "按 GPT-Image 家族官方结构匹配（新增型号按家族规则自动适配）",
+      "profile": {
+        "media_type": "image",
+        "provider": "OpenAI",
+        "family": "gpt-image",
+        "evidence_level": "documented",
+        "positioning": "OpenAI GPT Image 新版本，继承高文字排版准确率、复杂指令遵循与透明底能力。",
+        "best_for": ["商业海报/UI/包装排版", "透明底 PNG/WebP 素材", "多参考图高精度编辑"],
+        "avoid_when": ["传入 mask 遮罩参数（星算全线不支持）"],
+        "official_usage_logic": {
+          "prompt_formula": "[背景与画布环境] → [核心主体] → [具体材质与布局细节] → [逐字引号文本与约束]",
+          "key_rules": [
+            "按 Macro-to-Micro 分层写作，具体材质词替代空泛修饰词。",
+            "透明底 background=transparent 须搭配 png 或 webp。"
+          ]
+        },
+        "community_feedback": {
+          "praised": ["复杂文字渲染与多元素布局控制稳定"],
+          "pitfalls": ["超小字号长文本仍需回读检查"],
+          "pro_tips": ["局部修改把要保留的部分写进 prompt，不传 mask"]
+        },
+        "routing_signals": {
+          "tier_rank": 95,
+          "supports_text_layout": true,
+          "supports_transparent": true,
+          "supports_edit": true,
+          "supports_photoreal": true,
+          "supports_creative": true
+        },
+        "prompt_strategy": "按「背景环境 → 主体 → 材质布局 → 引号逐字文本与保留约束」写作。"
+      }
+    },
+    {
+      "family": "Google Gemini / Nano Banana / Imagen 图像家族",
+      "pattern": "^(gemini-.*(image|nano-banana)|imagen|nano-banana)",
+      "match_note": "按 Google 多模态图像（Gemini Image / Nano Banana）家族官方规则匹配",
+      "profile": {
+        "media_type": "image",
+        "provider": "Google",
+        "family": "gemini-image",
+        "evidence_level": "documented",
+        "positioning": "Google 多模态图像模型，擅长自然语言对话式生图/改图、写实摄影与角色一致性。",
+        "best_for": ["写实摄影与自然场景", "多参考融合与连续分镜", "常识/科普配图"],
+        "avoid_when": ["高密度长段落复杂排版"],
+        "official_usage_logic": {
+          "prompt_formula": "[生成指令] + [主体与动作] + [场景与环境] + [构图/镜头/风格/画幅]",
+          "key_rules": ["使用自然完整句子口述画面，避免逗号关键词堆砌与互相冲突的多重硬约束。"]
+        },
+        "community_feedback": {
+          "praised": ["写实光影自然、快速迭代性价比高、多图参考一致性好"],
+          "pitfalls": ["长段复杂文字容易出错字"],
+          "pro_tips": ["用清晰景别与光线描述提升成片质感"]
+        },
+        "routing_signals": {
+          "tier_rank": 85,
+          "supports_text_layout": false,
+          "supports_transparent": false,
+          "supports_edit": true,
+          "supports_photoreal": true,
+          "supports_creative": true
+        },
+        "prompt_strategy": "用自然语言描述主体动作、场景环境、镜头构图与光线风格。"
+      }
+    },
+    {
+      "family": "xAI Grok Imagine 图像家族",
+      "pattern": "^grok-imagine",
+      "match_note": "按 xAI Grok Imagine 家族规则匹配",
+      "profile": {
+        "media_type": "image",
+        "provider": "xAI",
+        "family": "grok-imagine",
+        "evidence_level": "observed",
+        "positioning": "xAI 风格化创意图像模型，适合显式风格描述与快速探索。",
+        "best_for": ["创意概念图", "强艺术风格表现", "短标牌文字"],
+        "avoid_when": ["参考图编辑同时要求严格固定新画幅"],
+        "official_usage_logic": {
+          "prompt_formula": "[明确主体与构图] + [显式艺术风格/媒介] + [镜头布光] + [引号短文字]",
+          "key_rules": ["风格必须显式写出；编辑模式写差异指令。"]
+        },
+        "community_feedback": {
+          "praised": ["创意表达自由、出图迅速"],
+          "pitfalls": ["编辑模式下可能跟随输入图比例"],
+          "pro_tips": ["写清具体艺术媒介与光线"]
+        },
+        "routing_signals": {
+          "tier_rank": 70,
+          "supports_text_layout": false,
+          "supports_transparent": false,
+          "supports_edit": true,
+          "supports_photoreal": false,
+          "supports_creative": true
+        },
+        "prompt_strategy": "显式写明艺术媒介风格、构图、布光与引号短文字。"
+      }
+    },
+    {
+      "family": "Flux / Seedream 等新接入生图家族",
+      "pattern": "^(flux|seedream|qwen-image|kolors|recraft|ideogram)",
+      "match_note": "按现代生图大模型通用自然语言简报规则匹配（具体参数以实时能力卡为准）",
+      "profile": {
+        "media_type": "image",
+        "provider": "Third-party",
+        "family": "general-image",
+        "evidence_level": "observed",
+        "positioning": "站内新上线生图模型，先通过实时能力卡与参数表确认支持字段后再提交。",
+        "best_for": ["风格化生图与专项视觉探索"],
+        "avoid_when": ["未核对实时参数表前盲传冷门参数"],
+        "official_usage_logic": {
+          "prompt_formula": "[主体与动作] + [环境与背景] + [构图与光线] + [明确材质与风格]",
+          "key_rules": ["优先用自然语言结构化描述画面，必要文本放引号并确认实时能力卡支持参数。"]
+        },
+        "community_feedback": {
+          "praised": ["专项风格或本地审美表现各有所长"],
+          "pitfalls": ["不同模型对 size/background/edit 字段支持差异大，先查表再发"],
+          "pro_tips": ["先用 capabilities --format table 看实时参数表"]
+        },
+        "routing_signals": {
+          "tier_rank": 60,
+          "supports_text_layout": false,
+          "supports_transparent": false,
+          "supports_edit": false,
+          "supports_photoreal": true,
+          "supports_creative": true
+        },
+        "prompt_strategy": "结构化写出主体、环境、构图光线与材质风格，参数按实时能力表传递。"
+      }
+    }
+  ]
 }

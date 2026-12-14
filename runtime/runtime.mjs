@@ -21,6 +21,76 @@ import crypto from "node:crypto";
  */
 export const RUNTIME_CONFIG_FILE = ".xsai-runtime.json";
 
+const OFFICIAL_MEDIA_ORIGINS = new Set([
+  "https://api.xsai5.xyz",
+  "https://la.api.xsai5.xyz",
+  "https://api-hk.xsai5.xyz"
+]);
+
+const FATAL_AUTH_CODES = new Set([
+  "invalid_grant",
+  "invalid_client",
+  "access_denied",
+  "expired_token",
+  "unauthorized",
+  "auth_recovery_required",
+  "http_401",
+  "authentication_error"
+]);
+
+const SCOPE_ERROR_CODES = new Set([
+  "scope_required",
+  "invalid_scope",
+  "insufficient_scope",
+  "permission_error"
+]);
+
+const TRANSIENT_POLL_CODES = new Set([
+  "network_error",
+  "timeout",
+  "http_408",
+  "http_429",
+  "http_502",
+  "http_503",
+  "http_504"
+]);
+
+export function parseScopes(raw) {
+  const parts = Array.isArray(raw)
+    ? raw.flatMap((item) => String(item || "").split(/[\s,]+/))
+    : String(raw || "").split(/[\s,]+/);
+  const seen = new Set();
+  const out = [];
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+// 只有这些错误才说明授权本身真的不可用、必须重新走一次授权。其余（断网、
+// 超时、5xx、限流、响应损坏）都是暂时性故障：曾经把它们一并当成"状态损坏"，
+// 结果一次网络抖动就把技能永久锁死 —— 连 auth login 都进不去，只能手删状态文件。
+export function isFatalAuthError(error) {
+  const code = String(error?.code || "");
+  if (code === "invalid_scope" || code === "scope_required") return false;
+  if (Number(error?.status) === 401) return true;
+  if (FATAL_AUTH_CODES.has(code)) return true;
+  return String(error?.errorType || "") === "authentication_error";
+}
+
+export function isScopeError(error) {
+  const code = String(error?.code || "");
+  const errorType = String(error?.errorType || "");
+  if (SCOPE_ERROR_CODES.has(code) || SCOPE_ERROR_CODES.has(errorType)) return true;
+  if (Number(error?.status) === 403) {
+    return /scope|权限不足|缺少.*权限/i.test(String(error?.message || ""));
+  }
+  return false;
+}
+
 function cleanBaseUrl(value) {
   return String(value || "").trim().replace(/\/+$/, "");
 }
@@ -81,6 +151,7 @@ function namespaceFor(authUrl, apiUrl) {
 export function createExternalSkillRuntime({
   clientId,
   consumerClientId = clientId,
+  cliCommand = "xsai-skill",
   defaultBaseUrl,
   defaultAuthBaseUrl = defaultBaseUrl,
   configDir,
@@ -98,6 +169,7 @@ export function createExternalSkillRuntime({
   const injected = readRuntimeConfig(configDir);
   const configuredBaseUrl = originOnly(injected?.baseUrl) || trustedBaseUrl(defaultBaseUrl, defaultBaseUrl);
   const configuredAuthBaseUrl = originOnly(injected?.authBaseUrl) || trustedBaseUrl(defaultAuthBaseUrl, defaultAuthBaseUrl);
+  const normalizedDefaultScopes = parseScopes(defaultScopes);
   const stateDir = () => {
     const configuredState = stateEnv && process.env[stateEnv];
     const sharedStateRoot = stateRoot(stateEnv, stateName);
@@ -105,8 +177,21 @@ export function createExternalSkillRuntime({
   };
   const statePath = () => path.join(stateDir(), "auth.json");
   const lockPath = () => path.join(stateDir(), ".auth.lock");
+  const loginLockPath = () => path.join(stateDir(), ".login.lock");
   let cachedAccessToken = null;
   let cachedAccessExpiresAt = 0;
+  let cachedStateKey = null;
+
+  function cacheKeyFor(state) {
+    if (!state?.refresh_token) return null;
+    return `${statePath()}::${state.auth_base_url || ""}::${state.refresh_token}::${state.updated_at || ""}`;
+  }
+
+  function clearMemoryCache() {
+    cachedAccessToken = null;
+    cachedAccessExpiresAt = 0;
+    cachedStateKey = null;
+  }
 
   async function readState() {
     try {
@@ -118,41 +203,106 @@ export function createExternalSkillRuntime({
   async function writeState(state) {
     await fs.mkdir(stateDir(), { recursive: true, mode: 0o700 });
     const temporary = `${statePath()}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
-    await fs.writeFile(temporary, `${JSON.stringify(state)}\n`, { mode: 0o600 });
-    await fs.chmod(temporary, 0o600);
-    await fs.rename(temporary, statePath());
-    await fs.chmod(statePath(), 0o600);
+    let renamed = false;
+    try {
+      await fs.writeFile(temporary, `${JSON.stringify(state)}\n`, { mode: 0o600 });
+      await fs.chmod(temporary, 0o600);
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        try {
+          await fs.rename(temporary, statePath());
+          renamed = true;
+          break;
+        } catch (error) {
+          if ((error.code === "EPERM" || error.code === "EBUSY") && attempt < 3) {
+            await new Promise((resolve) => setTimeout(resolve, 30 * (attempt + 1)));
+            continue;
+          }
+          throw error;
+        }
+      }
+      await fs.chmod(statePath(), 0o600);
+    } finally {
+      if (!renamed) await fs.rm(temporary, { force: true }).catch(() => {});
+    }
   }
 
-  async function withAuthLock(fn, { wait = true } = {}) {
+  async function acquireFileLock(targetLockPath) {
+    const tmp = `${targetLockPath}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+    const payload = `${process.pid} ${now()}\n`;
+    try {
+      await fs.writeFile(tmp, payload, { mode: 0o600 });
+      try {
+        await fs.link(tmp, targetLockPath);
+        return;
+      } catch (error) {
+        if (error.code === "EEXIST") throw error;
+        if (!["EPERM", "EXDEV", "ENOSYS", "ENOTSUP", "EINVAL"].includes(error.code)) throw error;
+      }
+    } finally {
+      await fs.rm(tmp, { force: true }).catch(() => {});
+    }
+    const handle = await fs.open(targetLockPath, "wx", 0o600);
+    try {
+      await handle.writeFile(payload);
+    } finally {
+      await handle.close();
+    }
+  }
+
+  async function withFileLock(targetLockPath, fn, { wait = true, waitTimeoutMs = 1_500, staleMs = 35_000 } = {}) {
     await fs.mkdir(stateDir(), { recursive: true, mode: 0o700 });
     const started = Date.now();
     while (true) {
       try {
-        const handle = await fs.open(lockPath(), "wx", 0o600);
-        await handle.writeFile(`${process.pid} ${Date.now()}\n`);
-        await handle.close();
-        try { return await fn(); } finally { await fs.rm(lockPath(), { force: true }); }
+        await acquireFileLock(targetLockPath);
+        try { return await fn(); } finally { await fs.rm(targetLockPath, { force: true }).catch(() => {}); }
       } catch (error) {
         if (error.code !== "EEXIST") throw error;
-        let ownerAlive = null;
+        let stale = false;
         try {
-          const owner = String(await fs.readFile(lockPath(), "utf8")).trim().split(/\s+/)[0];
-          const pid = Number(owner);
-          if (!Number.isInteger(pid) || pid <= 0) ownerAlive = null;
-          else { try { process.kill(pid, 0); ownerAlive = true; } catch (error) { ownerAlive = error.code === "ESRCH" ? false : null; } }
-        } catch {}
-        if (ownerAlive === false) { await fs.rm(lockPath(), { force: true }); continue; }
-        if (!wait || Date.now() - started > 1_500) throw Object.assign(new Error("授权操作正在进行，请稍后重试"), { code: "auth_busy" });
+          const [raw, stat] = await Promise.all([
+            fs.readFile(targetLockPath, "utf8"),
+            fs.stat(targetLockPath)
+          ]);
+          const trimmed = String(raw || "").trim();
+          const parts = trimmed.split(/\s+/);
+          const pid = Number(parts[0]);
+          const lockTs = Number(parts[1]);
+          let ownerAlive = null;
+          if (Number.isInteger(pid) && pid > 0) {
+            try { process.kill(pid, 0); ownerAlive = true; }
+            catch (killErr) { ownerAlive = killErr.code === "ESRCH" ? false : null; }
+          }
+          const emptyStale = trimmed === "" && (Date.now() - stat.mtimeMs) > 1_000;
+          const tsExpired = Number.isFinite(lockTs) && lockTs > 0 && (now() - lockTs) > staleMs;
+          const mtimeExpired = (Date.now() - stat.mtimeMs) > staleMs;
+          stale = ownerAlive === false || emptyStale || tsExpired || mtimeExpired;
+        } catch (inspectErr) {
+          if (inspectErr.code === "ENOENT") continue;
+        }
+        if (stale) {
+          await fs.rm(targetLockPath, { force: true }).catch(() => {});
+          continue;
+        }
+        if (!wait || (Date.now() - started) > waitTimeoutMs) {
+          throw Object.assign(new Error("授权操作正在进行，请稍后重试"), { code: "auth_busy" });
+        }
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
     }
   }
 
+  function withAuthLock(fn, options = {}) {
+    return withFileLock(lockPath(), fn, { staleMs: 35_000, ...options });
+  }
+
+  function withLoginLock(fn, options = {}) {
+    return withFileLock(loginLockPath(), fn, { wait: false, staleMs: 660_000, ...options });
+  }
+
   async function removeState() {
     return withAuthLock(async () => {
-      cachedAccessToken = null;
-      cachedAccessExpiresAt = 0;
+      clearMemoryCache();
       await fs.rm(statePath(), { force: true });
     }, { wait: true });
   }
@@ -176,8 +326,11 @@ export function createExternalSkillRuntime({
       const source = typeof body?.error === "string"
         ? { code: body.error, error: body.error, error_description: body.error_description }
         : body?.error || body || {};
+      const errorType = source?.type ? String(source.type) : undefined;
+      const rawCode = source?.code || source?.error || errorType || `http_${response.status}`;
       throw Object.assign(new Error(String(source.message || source.error_description || "请求失败")), {
-        code: String(source.code || source.error || `http_${response.status}`),
+        code: String(rawCode),
+        errorType,
         status: response.status,
         retryAfterMs: Number(response.headers?.get?.("retry-after") || 0) * 1000 || undefined
       });
@@ -186,76 +339,87 @@ export function createExternalSkillRuntime({
     return body;
   }
 
-  // 只有这些错误才说明授权本身真的不可用、必须重新走一次授权。其余（断网、
-  // 超时、5xx、限流、响应损坏）都是暂时性故障：曾经把它们一并当成"状态损坏"，
-  // 结果一次网络抖动就把技能永久锁死 —— 连 auth login 都进不去，只能手删状态文件。
-  const FATAL_AUTH_CODES = new Set(["invalid_grant", "invalid_client", "access_denied", "expired_token", "unauthorized"]);
-  function isFatalAuthError(error) {
-    const code = String(error?.code || "");
-    if (code === "invalid_scope") return false;
-    if (FATAL_AUTH_CODES.has(code)) return true;
-    return Number(error?.status) === 401;
-  }
-
   async function tokenFromRefresh(state, fetchImpl = globalThis.fetch, signal) {
     if (!state?.refresh_token) {
       throw Object.assign(new Error("请先完成设备授权"), { code: "auth_required" });
     }
     trustedBaseUrl(state.auth_base_url, configuredAuthBaseUrl);
     return withAuthLock(async () => {
-    const latest = await readState();
-    if (!latest?.refresh_token) throw Object.assign(new Error("请先完成设备授权"), { code: "auth_required" });
-    if (latest.auth_recovery_required) throw Object.assign(new Error("授权状态需要恢复，请运行 auth login 重新授权"), { code: "auth_recovery_required" });
-    await writeState({ ...latest, refresh_in_flight: { started_at: new Date().toISOString() } });
-    const body = new URLSearchParams({
-      client_id: clientId,
-      consumer_client_id: consumerClientId,
-      grant_type: "refresh_token",
-      refresh_token: latest.refresh_token
-    });
-    let token;
-    try { token = await fetchJson(
-      endpoint(trustedBaseUrl(latest.auth_base_url, configuredAuthBaseUrl), "/api/external/v1/device/token"),
-      {
-        method: "POST",
-        signal,
-        headers: { "content-type": "application/x-www-form-urlencoded" },
-        body
-      },
-      fetchImpl
-    ); } catch (error) {
-      const next = { ...latest, refresh_in_flight: undefined };
-      if (isFatalAuthError(error)) next.auth_recovery_required = true;
-      await writeState(next);
-      throw error;
-    }
-    if (!token?.access_token) {
-      throw Object.assign(new Error("授权刷新失败"), { code: "auth_required" });
-    }
-    await writeState({
-      ...latest,
-      refresh_token: token.refresh_token || latest.refresh_token,
-      scopes: token.scope || latest.scopes || [],
-      grant_permissions: token.grant_permissions || latest.grant_permissions,
-      grant_id: token.grant_id || latest.grant_id,
-      refresh_in_flight: undefined,
-      auth_recovery_required: undefined,
-      access_expires_at: token.expires_in
-        ? new Date(Date.now() + Number(token.expires_in) * 1000).toISOString()
-        : state.access_expires_at,
-      updated_at: new Date().toISOString()
-    });
-    cachedAccessToken = token.access_token;
-    cachedAccessExpiresAt = token.expires_in ? now() + Number(token.expires_in) * 1000 : now() + 60_000;
-    return token.access_token;
+      const latest = await readState();
+      if (!latest?.refresh_token) throw Object.assign(new Error("请先完成设备授权"), { code: "auth_required" });
+      if (latest.auth_recovery_required) throw Object.assign(new Error("授权状态需要恢复，请运行 auth login 重新授权"), { code: "auth_recovery_required" });
+      if (latest.refresh_in_flight) {
+        await writeState({
+          ...latest,
+          refresh_in_flight: undefined,
+          auth_recovery_required: true,
+          recovery_reason: "interrupted_refresh"
+        });
+        throw Object.assign(new Error("上次令牌刷新意外中断，为避免重放风险请运行 auth login 重新授权"), { code: "auth_recovery_required" });
+      }
+      await writeState({
+        ...latest,
+        refresh_in_flight: { started_at: new Date(now()).toISOString(), pid: process.pid }
+      });
+      const body = new URLSearchParams({
+        client_id: clientId,
+        consumer_client_id: consumerClientId,
+        grant_type: "refresh_token",
+        refresh_token: latest.refresh_token
+      });
+      let token;
+      try {
+        token = await fetchJson(
+          endpoint(trustedBaseUrl(latest.auth_base_url, configuredAuthBaseUrl), "/api/external/v1/device/token"),
+          {
+            method: "POST",
+            signal,
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body
+          },
+          fetchImpl
+        );
+      } catch (error) {
+        const next = { ...latest, refresh_in_flight: undefined };
+        if (isFatalAuthError(error)) {
+          next.auth_recovery_required = true;
+          next.recovery_reason = String(error.code || "unauthorized");
+        }
+        await writeState(next);
+        throw error;
+      }
+      if (!token?.access_token) {
+        await writeState({ ...latest, refresh_in_flight: undefined });
+        throw Object.assign(new Error("授权刷新失败"), { code: "auth_required" });
+      }
+      const scopes = parseScopes(token.scope ?? latest.scopes);
+      const updatedState = {
+        ...latest,
+        refresh_token: token.refresh_token || latest.refresh_token,
+        scopes,
+        grant_permissions: token.grant_permissions || latest.grant_permissions,
+        grant_id: token.grant_id || latest.grant_id,
+        refresh_in_flight: undefined,
+        auth_recovery_required: undefined,
+        recovery_reason: undefined,
+        access_expires_at: token.expires_in
+          ? new Date(now() + Number(token.expires_in) * 1000).toISOString()
+          : latest.access_expires_at,
+        updated_at: new Date(now()).toISOString()
+      };
+      await writeState(updatedState);
+      cachedAccessToken = token.access_token;
+      cachedAccessExpiresAt = token.expires_in ? now() + Number(token.expires_in) * 1000 : now() + 60_000;
+      cachedStateKey = cacheKeyFor(updatedState);
+      return token.access_token;
     }, { wait: true });
   }
 
-  // 服务端对"授权里没有这个 scope"的响应是 403 + permission_error。它是**可修复**的:
+  // 服务端对"授权里没有这个 scope"的响应是 403 + permission_error/insufficient_scope。它是**可修复**的:
   // 用户重新跑一次 auth login 拿到完整权限即可。把它原样抛成 http_403,用户只会看到
-  // 一句看不出下一步的失败;这里统一映射成 scope_required 并附带修复命令。
+  // 一句看不出下一步的失败;这里只对真正的权限类 403 映射成 scope_required，避免风控/WAF 403 误导用户重登。
   function scopeHintFor(pathname) {
-    return `权限不足:当前授权不包含该操作。请重新运行 auth login 申请完整权限后重试(${pathname})`;
+    return `权限不足:当前授权不包含该操作。请重新运行 ${cliCommand} auth login 申请完整权限后重试(${pathname})`;
   }
 
   async function apiRequest(pathname, { method = "GET", token, body, headers = {}, signal, fetchImpl = globalThis.fetch } = {}) {
@@ -274,7 +438,7 @@ export function createExternalSkillRuntime({
         body: payload
       }, fetchImpl);
     } catch (error) {
-      if (Number(error?.status) === 403) {
+      if (Number(error?.status) === 403 && isScopeError(error)) {
         throw Object.assign(new Error(scopeHintFor(pathname)), { code: "scope_required", status: 403 });
       }
       throw error;
@@ -282,22 +446,53 @@ export function createExternalSkillRuntime({
   }
 
   async function authorizedRequest(pathname, options = {}) {
-    const token = cachedAccessToken && cachedAccessExpiresAt > now() + 30_000
+    const fetchImpl = options.fetchImpl || globalThis.fetch;
+    const state = await readState();
+    const stateKey = cacheKeyFor(state);
+    const usedCache = Boolean(
+      state &&
+      !state.auth_recovery_required &&
+      !state.refresh_in_flight &&
+      cachedAccessToken &&
+      stateKey &&
+      cachedStateKey === stateKey &&
+      cachedAccessExpiresAt > now() + 30_000
+    );
+    const token = usedCache
       ? cachedAccessToken
-      : await tokenFromRefresh(await readState(), options.fetchImpl || globalThis.fetch, options.signal);
-    return apiRequest(pathname, { ...options, token });
+      : await tokenFromRefresh(state, fetchImpl, options.signal);
+    try {
+      return await apiRequest(pathname, { ...options, token, fetchImpl });
+    } catch (error) {
+      if (Number(error?.status) === 401 || isFatalAuthError(error)) {
+        clearMemoryCache();
+        if (usedCache) {
+          const freshToken = await tokenFromRefresh(await readState(), fetchImpl, options.signal);
+          return apiRequest(pathname, { ...options, token: freshToken, fetchImpl });
+        }
+      }
+      throw error;
+    }
   }
 
   async function downloadFile(url, output, { fetchImpl = globalThis.fetch } = {}) {
     let targetUrl;
     try {
       targetUrl = new URL(String(url));
-      const allowedOrigins = new Set([new URL(configuredBaseUrl).origin]);
-      if (allowedOrigins.has("https://api.xsai5.xyz")) {
-        allowedOrigins.add("https://la.api.xsai5.xyz");
-        allowedOrigins.add("https://api-hk.xsai5.xyz");
+      const configuredUrl = new URL(configuredBaseUrl);
+      const allowedOrigins = new Set([configuredUrl.origin]);
+      if (OFFICIAL_MEDIA_ORIGINS.has(configuredUrl.origin)) {
+        for (const origin of OFFICIAL_MEDIA_ORIGINS) allowedOrigins.add(origin);
       }
-      if (!allowedOrigins.has(targetUrl.origin) || !/^https:$/.test(targetUrl.protocol) || targetUrl.username || targetUrl.password || !targetUrl.pathname.startsWith("/v1/media/")) throw new Error("untrusted download url");
+      if (
+        !allowedOrigins.has(targetUrl.origin) ||
+        targetUrl.protocol !== configuredUrl.protocol ||
+        targetUrl.username ||
+        targetUrl.password ||
+        !targetUrl.pathname.startsWith("/v1/media/")
+      ) {
+        throw new Error("untrusted download url");
+      }
     } catch {
       throw Object.assign(new Error("下载地址不受信任"), { code: "invalid_request" });
     }
@@ -305,113 +500,239 @@ export function createExternalSkillRuntime({
     const timer = setTimeout(() => controller.abort(), 300_000);
     let temporary;
     try {
-    const response = await fetchImpl(targetUrl.href, { redirect: "error", signal: controller.signal });
-    if (!response.ok || !response.body) throw Object.assign(new Error("结果下载失败"), { code: `http_${response.status}` });
-    let target = path.resolve(output);
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    try {
-      await fs.access(target);
-      const extension = path.extname(target);
-      target = `${extension ? target.slice(0, -extension.length) : target}-${crypto.randomBytes(3).toString("hex")}${extension}`;
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
-    temporary = `${target}.part-${crypto.randomBytes(6).toString("hex")}`;
+      const response = await fetchImpl(targetUrl.href, { redirect: "error", signal: controller.signal });
+      if (!response.ok || !response.body) throw Object.assign(new Error("结果下载失败"), { code: `http_${response.status}` });
+      let target = path.resolve(output);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      try {
+        await fs.access(target);
+        const extension = path.extname(target);
+        target = `${extension ? target.slice(0, -extension.length) : target}-${crypto.randomBytes(3).toString("hex")}${extension}`;
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+      temporary = `${target}.part-${crypto.randomBytes(6).toString("hex")}`;
       await pipeline(Readable.fromWeb(response.body), createWriteStream(temporary, { flags: "wx", mode: 0o600 }), { signal: controller.signal });
       await fs.link(temporary, target);
       return target;
     } finally {
       clearTimeout(timer);
-      if (temporary) await fs.rm(temporary, { force: true });
+      if (temporary) await fs.rm(temporary, { force: true }).catch(() => {});
     }
   }
 
-  async function login(args = {}, fetchImpl = globalThis.fetch) {
-    const requested = String(args.scope || defaultScopes.join(","))
-      .split(/[\s,]+/)
-      .map((value) => value.trim())
-      .filter(Boolean);
+  async function login(args = {}, fetchImpl = globalThis.fetch, { sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
+    const requestedRaw = args.scope && args.scope !== true ? args.scope : normalizedDefaultScopes;
+    const requested = parseScopes(requestedRaw);
     const authBaseUrl = configuredAuthBaseUrl;
     const existing = await readState();
-    const granted = Array.isArray(existing?.scopes) ? existing.scopes : String(existing?.scopes || "").split(/\s+/).filter(Boolean);
-    const reusable = Boolean(existing?.refresh_token) && !existing?.auth_recovery_required;
+    const granted = parseScopes(existing?.scopes);
+    const sameAuthOrigin = !existing?.auth_base_url || originOnly(existing.auth_base_url) === authBaseUrl;
+    const reusable =
+      sameAuthOrigin &&
+      Boolean(existing?.refresh_token) &&
+      !existing?.auth_recovery_required &&
+      !existing?.refresh_in_flight;
+
     if (reusable && requested.every((scope) => granted.includes(scope))) {
       try {
         await tokenFromRefresh(existing, fetchImpl);
-        return { status: "authorized", reused: true, scopes: requested };
+        const refreshed = await readState();
+        return {
+          status: "authorized",
+          reused: true,
+          scopes: parseScopes(refreshed?.scopes ?? granted)
+        };
       } catch (error) {
-        // 权限不足、或状态已标记需要恢复时，继续往下走一次完整的设备授权 ——
-        // 这条分支本身就是恢复路径，不能把用户又弹回同一个死胡同。
-        if (error.code !== "invalid_scope" && error.code !== "auth_recovery_required") throw error;
-      }
-    }
-    return withAuthLock(async () => {
-    const latest = await readState();
-    const body = new URLSearchParams({
-      client_id: clientId,
-      consumer_client_id: consumerClientId,
-      scope: requested.join(" ")
-    });
-    // 状态被标记为需要恢复时，旧 refresh_token 可能已被消费或撤销；再拿它换取授权
-    // 会命中服务端的 refresh replay 检测，反而把整个共享 Grant 撤销掉。
-    if (latest?.refresh_token && !latest.auth_recovery_required) body.set("refresh_token", latest.refresh_token);
-    const device = await fetchJson(endpoint(authBaseUrl, "/api/external/v1/device/authorize"), {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body
-    }, fetchImpl);
-    process.stdout.write(`${JSON.stringify({
-      status: "awaiting_browser",
-      verification_uri: device.verification_uri,
-      user_code: device.user_code,
-      expires_in: device.expires_in
-    })}\n`);
-    const expiresAt = Date.now() + Math.max(1, Number(device.expires_in) || 600) * 1000;
-    let interval = Math.max(1, Number(device.interval) || 5);
-    while (Date.now() < expiresAt) {
-      await new Promise((resolve) => setTimeout(resolve, interval * 1000));
-      try {
-        const token = await fetchJson(endpoint(authBaseUrl, "/api/external/v1/device/token"), {
-          method: "POST",
-          headers: { "content-type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams({
-            client_id: clientId,
-            consumer_client_id: consumerClientId,
-            grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-            device_code: device.device_code
-          })
-        }, fetchImpl);
-        if (!token?.refresh_token) {
-          throw Object.assign(new Error("授权响应缺少刷新令牌"), { code: "auth_required" });
+        // 授权已失效、权限不足或状态标记需要恢复时，直接继续走一次完整设备授权实现「一遍自愈」。
+        if (!isFatalAuthError(error) && !isScopeError(error) && error.code !== "auth_recovery_required") {
+          throw error;
         }
-        await writeState({
-          auth_base_url: authBaseUrl,
-          base_url: configuredBaseUrl,
-          client_id: clientId,
-          consumer_client_id: consumerClientId,
-          refresh_token: token.refresh_token,
-          scopes: token.scope || requested,
-          grant_permissions: token.grant_permissions || { [consumerClientId]: { scopes: token.scope || requested } },
-          access_expires_at: token.expires_in
-            ? new Date(Date.now() + Number(token.expires_in) * 1000).toISOString()
-            : null,
-          created_at: new Date().toISOString()
-        });
-        return { status: "authorized", scopes: token.scope || requested };
-      } catch (error) {
-        if (error.code === "authorization_pending") continue;
-        if (error.code === "slow_down") { interval += 5; continue; }
-        throw error;
       }
     }
-    throw Object.assign(new Error("设备授权已过期"), { code: "timeout" });
-    }, { wait: false });
+
+    return withLoginLock(async () => {
+      const latest = await readState();
+      const latestSameOrigin = !latest?.auth_base_url || originOnly(latest.auth_base_url) === authBaseUrl;
+      const body = new URLSearchParams({
+        client_id: clientId,
+        consumer_client_id: consumerClientId,
+        scope: requested.join(" ")
+      });
+      // 状态标记为需要恢复、刷新中断或不同源环境时，绝不递交旧 refresh_token（避免触发 replay 或跨环境泄漏）。
+      if (latestSameOrigin && latest?.refresh_token && !latest.auth_recovery_required && !latest.refresh_in_flight) {
+        body.set("refresh_token", latest.refresh_token);
+      }
+      const device = await fetchJson(endpoint(authBaseUrl, "/api/external/v1/device/authorize"), {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body
+      }, fetchImpl);
+      if (!device?.device_code || !device?.verification_uri || !device?.user_code) {
+        throw Object.assign(new Error("设备授权响应缺少必要字段"), { code: "invalid_response" });
+      }
+      process.stdout.write(`${JSON.stringify({
+        status: "awaiting_browser",
+        verification_uri: device.verification_uri,
+        user_code: device.user_code,
+        expires_in: device.expires_in
+      })}\n`);
+      const expiresAt = Date.now() + Math.max(1, Number(device.expires_in) || 600) * 1000;
+      let interval = Math.max(1, Number(device.interval) || 5);
+      let transientErrors = 0;
+      const maxTransientErrors = 5;
+
+      while (Date.now() < expiresAt) {
+        await sleep(interval * 1000);
+        try {
+          const token = await fetchJson(endpoint(authBaseUrl, "/api/external/v1/device/token"), {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+              client_id: clientId,
+              consumer_client_id: consumerClientId,
+              grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+              device_code: device.device_code
+            })
+          }, fetchImpl);
+          transientErrors = 0;
+          if (!token?.refresh_token) {
+            throw Object.assign(new Error("授权响应缺少刷新令牌"), { code: "auth_required" });
+          }
+          const finalScopes = parseScopes(token.scope ?? requested);
+          await withAuthLock(async () => {
+            const current = await readState();
+            const preserveCurrent = current && (!current.auth_base_url || originOnly(current.auth_base_url) === authBaseUrl);
+            const mergedPermissions = {
+              ...(preserveCurrent && current?.grant_permissions && typeof current.grant_permissions === "object" ? current.grant_permissions : {}),
+              ...(token.grant_permissions && typeof token.grant_permissions === "object"
+                ? token.grant_permissions
+                : { [consumerClientId]: { scopes: finalScopes } })
+            };
+            const nextLoginState = {
+              auth_base_url: authBaseUrl,
+              base_url: configuredBaseUrl,
+              client_id: clientId,
+              consumer_client_id: consumerClientId,
+              refresh_token: token.refresh_token,
+              scopes: finalScopes,
+              grant_permissions: mergedPermissions,
+              ...(token.grant_id || (preserveCurrent && current?.grant_id) ? { grant_id: token.grant_id || current.grant_id } : {}),
+              access_expires_at: token.expires_in
+                ? new Date(now() + Number(token.expires_in) * 1000).toISOString()
+                : null,
+              created_at: (preserveCurrent && current?.created_at) || new Date(now()).toISOString(),
+              updated_at: new Date(now()).toISOString()
+            };
+            await writeState(nextLoginState);
+            if (token.access_token) {
+              cachedAccessToken = token.access_token;
+              cachedAccessExpiresAt = token.expires_in ? now() + Number(token.expires_in) * 1000 : now() + 60_000;
+              cachedStateKey = cacheKeyFor(nextLoginState);
+            } else {
+              clearMemoryCache();
+            }
+          }, { wait: true });
+          return { status: "authorized", scopes: finalScopes };
+        } catch (error) {
+          if (error.code === "authorization_pending") { transientErrors = 0; continue; }
+          if (error.code === "slow_down") { transientErrors = 0; interval += 5; continue; }
+          const isTransient =
+            Number(error?.status) >= 500 ||
+            TRANSIENT_POLL_CODES.has(String(error?.code || ""));
+          if (isTransient) {
+            transientErrors += 1;
+            if (transientErrors <= maxTransientErrors) continue;
+          }
+          throw error;
+        }
+      }
+      throw Object.assign(new Error("设备授权已过期"), { code: "timeout" });
+    }, { wait: false, staleMs: 660_000 });
+  }
+
+  async function getAuthStatus() {
+    const state = await readState();
+    if (!state || !state.refresh_token) {
+      return {
+        status: "signed_out",
+        base_url: configuredBaseUrl,
+        auth_base_url: configuredAuthBaseUrl
+      };
+    }
+    const scopes = parseScopes(state.scopes);
+    const missingScopes = normalizedDefaultScopes.filter((s) => !scopes.includes(s));
+    const stateAuthOrigin = state.auth_base_url ? originOnly(state.auth_base_url) : configuredAuthBaseUrl;
+    if (!stateAuthOrigin || stateAuthOrigin !== configuredAuthBaseUrl) {
+      return {
+        status: "env_mismatch",
+        scopes,
+        missing_scopes: missingScopes,
+        base_url: state.base_url || configuredBaseUrl,
+        auth_base_url: state.auth_base_url || null,
+        expected_auth_base_url: configuredAuthBaseUrl
+      };
+    }
+    if (state.auth_recovery_required || state.refresh_in_flight) {
+      return {
+        status: "auth_recovery_required",
+        reason: state.recovery_reason || (state.refresh_in_flight ? "interrupted_refresh" : "recovery_required"),
+        scopes,
+        missing_scopes: missingScopes,
+        base_url: state.base_url || configuredBaseUrl,
+        auth_base_url: stateAuthOrigin
+      };
+    }
+    return {
+      status: "configured",
+      scopes,
+      missing_scopes: missingScopes,
+      base_url: state.base_url || configuredBaseUrl,
+      auth_base_url: stateAuthOrigin,
+      ...(state.grant_id ? { grant_id: state.grant_id } : {}),
+      ...(state.access_expires_at ? { access_expires_at: state.access_expires_at } : {})
+    };
+  }
+
+  async function handleAuthCommand(args = {}, fetchImpl = globalThis.fetch) {
+    const sub = String(args.subcommand || "").trim().toLowerCase();
+    if (sub === "login") return login(args, fetchImpl);
+    if (sub === "status") return getAuthStatus();
+    if (sub === "logout") {
+      await removeState();
+      return { status: "signed_out" };
+    }
+    throw Object.assign(new Error("未知 auth 子命令，仅支持 login / status / logout"), { code: "invalid_request" });
+  }
+
+  function normalizeAuthError(error) {
+    const code = String(error?.code || "");
+    if (code === "auth_required") {
+      return {
+        code: "auth_required",
+        message: `未登录星算账户。请运行 ${cliCommand} auth login 完成设备授权后重试`
+      };
+    }
+    if (isFatalAuthError(error)) {
+      return {
+        code: "auth_recovery_required",
+        message: `星算授权已失效，请运行 ${cliCommand} auth login 重新授权`
+      };
+    }
+    if (code === "scope_required" || code === "invalid_scope" || code === "auth_busy" || code === "authorization_pending") {
+      return {
+        code,
+        message: String(error?.message || "授权请求失败")
+      };
+    }
+    return null;
   }
 
   return {
     stateDir,
     statePath,
     lockPath,
+    loginLockPath,
     // 生效的地址（可能是安装器注入的）。脚本要拼请求 URL 时必须用这两个，
     // 否则会和授权状态目录用的地址不是同一对。
     readState,
@@ -424,6 +745,12 @@ export function createExternalSkillRuntime({
     authorizedRequest,
     downloadFile,
     login,
+    getAuthStatus,
+    handleAuthCommand,
+    normalizeAuthError,
+    isFatalAuthError,
+    isScopeError,
+    parseScopes,
     baseUrl: () => configuredBaseUrl,
     authBaseUrl: () => configuredAuthBaseUrl
   };
