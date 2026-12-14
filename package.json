@@ -1,6 +1,6 @@
 {
   "name": "@xingsuan/xsai-image-skill",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "private": false,
   "type": "module",
   "description": "星算外部生图 Skill：设备授权、模型画像与图片生成/编辑。",
@@ -11,7 +11,7 @@
     "xsai-image": "scripts/image.mjs"
   },
   "xsai": {
-    "runtimeVersion": "0.6.0",
+    "runtimeVersion": "0.7.0",
     "repositorySlug": "ly1713/xsai-image-skill"
   },
   "scripts": {

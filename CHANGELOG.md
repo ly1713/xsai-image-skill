@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.1 - 2026-12-14
+
+- **命令行 24 小时无感版本提醒**：`runtime/runtime.mjs` 升级至 `0.7.0`（三仓库逐字节一致），在 `capabilities`、`models` 与 `auth status` 中每 24 小时最多静默检查一次星算插件目录版本（1.5 秒超时、断网/失败静默忽略、本地缓存于授权状态目录的 `update-check.json`、`XSAI_DISABLE_UPDATE_CHECK=1` 可关闭）；发现新版时附带 `update_notice` 字段（或表格末尾提示），由 Agent 完成当前任务后顺带提醒升级，绝不阻塞干活。
+- **元数据与测试**：`scripts/image.mjs` 导出 `SKILL_VERSION = "1.5.1"`，`SKILL.md` 新增版本更新提示约定，`test/auth-runtime.test.mjs` 补齐缓存命中、版本大小比对、超时降级与环境变量开关测试。
+
 ## 1.5.0 - 2026-12-14
 
 - **实时模型与参数同步**：新增 `runtime/catalog.mjs`，合并中转 `/v1/images/capabilities`、`/v1/models` 与主站公开参考 `model-api-reference.txt`/`api-models.txt`，新增 `capabilities` 与 `models --public --format table` 实时参数表，支持家族规则兜底未收录新模型。
