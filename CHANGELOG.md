@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.0 - 2026-12-27
+
+- **使用中更新提醒与一键自升级**：`runtime/runtime.mjs` 升级至 `0.8.0`，新增 `check-update` 与 `upgrade [--force]`（优先走星算镜像 `dl.xsai5.xyz`，回落 GitHub raw，校验仓库与标签并防路径穿越，全量暂存后原子覆盖且保留 `.xsai-runtime.json`/`auth.json`）；`generate`/`edit`/`watch`/`download` 一并接入 24 小时无感 `update_notice` 提醒。
+- **提示词手册与报错自修**：新增 `references/prompt-playbook.md`（6 大热门场景模板 + 各模型官方公式与反例）并加入安装清单；参数校验失败或网关 400 自动回显 `allowed_parameters`，智能体一轮即可改对。
+- **Relay 驼峰能力卡与全参数支持**：`runtime/catalog.mjs` 解析实时 camelCase 能力卡；放宽同步超时至 300s（异步创建 60s）；补齐 `--async --wait --output`、`watch`、`b64_json` 多图编号保存、`--thinking-level`、`--layer`、`--layer-max-count`、`--extra-param`，`--n` 放宽至 1..10；`--aspect-ratio` 自动映射合法 `size`，`quality` 自动在 `low/medium/high` 与 `1k/2k/4k/8k` 间对齐，`generate` 自动剥离 `input_fidelity`。
+- **模型目录更新与安全错误提示**：移除已下架的 `gemini-3.1-flash-image`，补齐 `gemini-nano-banana-3` 与 `qwen-image-2.1` 画像及路由；已登记安全错误码附带脱敏提示、`param`、`request_id` 和 `hint`。
+
 ## 1.5.1 - 2026-12-14
 
 - **命令行 24 小时无感版本提醒**：`runtime/runtime.mjs` 升级至 `0.7.0`（三仓库逐字节一致），在 `capabilities`、`models` 与 `auth status` 中每 24 小时最多静默检查一次星算插件目录版本（1.5 秒超时、断网/失败静默忽略、本地缓存于授权状态目录的 `update-check.json`、`XSAI_DISABLE_UPDATE_CHECK=1` 可关闭）；发现新版时附带 `update_notice` 字段（或表格末尾提示），由 Agent 完成当前任务后顺带提醒升级，绝不阻塞干活。

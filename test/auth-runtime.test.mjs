@@ -415,11 +415,11 @@ test("命令行 24 小时无感版本提醒：新版提示、表格文本追加�
   const catalog = JSON.parse(fs.readFileSync(path.join(rootDir, "plugin-catalog.json"), "utf8"));
   assert.equal(SKILL_VERSION, pkg.version);
   assert.equal(catalog.version, pkg.version);
-  assert.equal(catalog.runtime_version, "0.7.0");
-  assert.equal(isNewerVersion("1.6.0", "1.5.1"), true);
-  assert.equal(isNewerVersion("v1.5.2", "1.5.1"), true);
-  assert.equal(isNewerVersion("1.5.1", "1.5.1"), false);
-  assert.equal(isNewerVersion("1.0.0", "1.5.1"), false);
+  assert.equal(catalog.runtime_version, "0.8.0");
+  assert.equal(isNewerVersion("1.7.0", "1.6.0"), true);
+  assert.equal(isNewerVersion("v1.6.1", "1.6.0"), true);
+  assert.equal(isNewerVersion("1.6.0", "1.6.0"), false);
+  assert.equal(isNewerVersion("1.0.0", "1.6.0"), false);
 
   const dir = makeTempDir("xsai-img-update-");
   let clock = 1_700_000_000_000;
@@ -503,6 +503,16 @@ test("命令行 24 小时无感版本提醒：新版提示、表格文本追加�
         });
         assert.equal(disabled, null);
       });
+
+      assert.equal(typeof rt.checkUpdateStatus, "function");
+      assert.equal(typeof rt.upgradeSkill, "function");
+      const checkRes = await rt.checkUpdateStatus({
+        fetchImpl: async () => new Response(JSON.stringify({
+          updates: [{ plugin_id: "xsai-image-skill", current_version: "1.5.1", latest_version: "1.6.0" }]
+        }), { status: 200 })
+      });
+      assert.equal(checkRes.status, "update_available");
+      assert.equal(checkRes.upgrade_command, "xsai-skill upgrade");
     });
   });
   fs.rmSync(dir, { recursive: true, force: true });

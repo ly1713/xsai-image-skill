@@ -64,6 +64,21 @@ export function parseSemver(value) {
   return numbers.every((num) => Number.isInteger(num) && num >= 0) ? numbers : null;
 }
 
+export function sanitizeErrorMessage(message, fallback = "请求失败") {
+  const raw = String(message ?? "").trim();
+  if (!raw) return fallback;
+  const cleaned = raw
+    .replace(/Bearer\s+[A-Za-z0-9._\-+=]+/gi, "Bearer [已脱敏]")
+    .replace(/xsai_(?:ext_)?(?:at|rt|dc|sk)_[A-Za-z0-9_\-]+/gi, "[已脱敏]")
+    .replace(/\bsk-[A-Za-z0-9_\-]{12,}/g, "[已脱敏]")
+    .replace(/\bghp_[A-Za-z0-9]{16,}/g, "[已脱敏]")
+    .replace(/(?:\/(?:home|Users|tmp|var|www|etc|root|opt)\/[^\s"'`,;)}\]]+|[A-Za-z]:\\[^\s"'`,;)}\]]+)/g, "[路径已隐藏]")
+    .replace(/\{[^{}]*"(?:api_?key|token|secret|password|authorization|provider_secret|credential)"[^{}]*\}/gi, "[已脱敏]")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned ? cleaned.slice(0, 300) : fallback;
+}
+
 export function isNewerVersion(latest, current) {
   const left = parseSemver(latest);
   const right = parseSemver(current);
@@ -336,13 +351,17 @@ export function createExternalSkillRuntime({
   }
 
   async function fetchJson(url, options = {}, fetchImpl = globalThis.fetch) {
+    const { timeoutMs = 30_000, ...fetchOptions } = options;
+    const resolvedTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+      ? Number(timeoutMs)
+      : 30_000;
     let response;
     let text;
     try {
       response = await fetchImpl(url, {
-        ...options,
+        ...fetchOptions,
         redirect: "error",
-        signal: options.signal || AbortSignal.timeout(30_000)
+        signal: fetchOptions.signal || AbortSignal.timeout(resolvedTimeoutMs)
       });
       text = await response.text();
     } catch (error) {
@@ -351,15 +370,22 @@ export function createExternalSkillRuntime({
     let body = null;
     try { body = text ? JSON.parse(text) : null; } catch { body = null; }
     if (!response.ok) {
+      const hasStructuredJson = Boolean(body && typeof body === "object");
       const source = typeof body?.error === "string"
         ? { code: body.error, error: body.error, error_description: body.error_description }
         : body?.error || body || {};
       const errorType = source?.type ? String(source.type) : undefined;
       const rawCode = source?.code || source?.error || errorType || `http_${response.status}`;
+      const param = source?.param || source?.parameter ? String(source.param || source.parameter) : undefined;
+      const requestId = response.headers?.get?.("x-nexai-request-id")
+        || (body?.request_id ? String(body.request_id) : undefined);
       throw Object.assign(new Error(String(source.message || source.error_description || "请求失败")), {
         code: String(rawCode),
         errorType,
         status: response.status,
+        hasStructuredJson,
+        ...(param ? { param } : {}),
+        ...(requestId ? { requestId } : {}),
         retryAfterMs: Number(response.headers?.get?.("retry-after") || 0) * 1000 || undefined
       });
     }
@@ -450,7 +476,7 @@ export function createExternalSkillRuntime({
     return `权限不足:当前授权不包含该操作。请重新运行 ${cliCommand} auth login 申请完整权限后重试(${pathname})`;
   }
 
-  async function apiRequest(pathname, { method = "GET", token, body, headers = {}, signal, fetchImpl = globalThis.fetch } = {}) {
+  async function apiRequest(pathname, { method = "GET", token, body, headers = {}, signal, timeoutMs, fetchImpl = globalThis.fetch } = {}) {
     const requestHeaders = { accept: "application/json", ...headers, authorization: `Bearer ${token}` };
     let payload = body;
     if (body && typeof body === "object" && !(typeof FormData !== "undefined" && body instanceof FormData)) {
@@ -462,6 +488,7 @@ export function createExternalSkillRuntime({
       return await fetchJson(endpoint(trustedBaseUrl(state?.base_url, configuredBaseUrl), pathname), {
         method,
         signal,
+        timeoutMs,
         headers: requestHeaders,
         body: payload
       }, fetchImpl);
@@ -731,7 +758,8 @@ export function createExternalSkillRuntime({
       release_url: skillRepository
         ? `https://github.com/${skillRepository}/releases/tag/v${cleanLatest}`
         : `${configuredAuthBaseUrl}/plugin/${encodeURIComponent(skillId)}`,
-      upgrade_hint: "可在星算助手「已安装技能」一键更新，或从星算官方仓库更新技能文件。"
+      upgrade_command: `${cliCommand} upgrade`,
+      upgrade_hint: `可在星算助手「工具管理 / 已安装技能」点一次重新注入或更新，或征得用户同意后运行 ${cliCommand} upgrade 一键升级本地技能文件。`
     };
   }
 
@@ -817,6 +845,240 @@ export function createExternalSkillRuntime({
     }
   }
 
+  async function checkUpdateStatus({ fetchImpl = globalThis.fetch } = {}) {
+    if (!skillId || !skillVersion) {
+      throw Object.assign(new Error("当前技能未配置版本信息"), { code: "invalid_request" });
+    }
+    const existingCache = await readUpdateCache();
+    const controller = new AbortController();
+    let timer;
+    try {
+      const response = await Promise.race([
+        fetchImpl(endpoint(configuredAuthBaseUrl, "/api/desktop/v1/plugins/check-updates"), {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json"
+          },
+          redirect: "error",
+          signal: controller.signal,
+          body: JSON.stringify({
+            installed: [{ plugin_id: skillId, version: skillVersion }]
+          })
+        }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new Error("update_check_timeout"));
+          }, 5_000);
+          timer.unref?.();
+        })
+      ]);
+      if (!response?.ok) {
+        return {
+          status: "check_failed",
+          skill_id: skillId,
+          current_version: skillVersion,
+          message: "暂无法检查最新版本，请稍后重试"
+        };
+      }
+      const data = await response.json().catch(() => null);
+      if (!data || !Array.isArray(data.updates)) {
+        return {
+          status: "check_failed",
+          skill_id: skillId,
+          current_version: skillVersion,
+          message: "暂无法检查最新版本，请稍后重试"
+        };
+      }
+      const match = data.updates.find((item) => String(item?.plugin_id || "") === skillId);
+      const latestVersion = String(match?.latest_version || skillVersion).trim().replace(/^v/i, "") || skillVersion;
+      await writeUpdateCache({
+        ...existingCache,
+        [skillId]: { checked_at: now(), latest_version: latestVersion }
+      });
+      if (isNewerVersion(latestVersion, skillVersion)) {
+        return {
+          status: "update_available",
+          skill_id: skillId,
+          current_version: skillVersion,
+          latest_version: latestVersion,
+          release_url: skillRepository
+            ? `https://github.com/${skillRepository}/releases/tag/v${latestVersion}`
+            : `${configuredAuthBaseUrl}/plugin/${encodeURIComponent(skillId)}`,
+          upgrade_command: `${cliCommand} upgrade`,
+          upgrade_hint: `可在星算助手「工具管理 / 已安装技能」点一次重新注入或更新，或征得用户同意后运行 ${cliCommand} upgrade 一键升级本地技能文件。`
+        };
+      }
+      return {
+        status: "up_to_date",
+        skill_id: skillId,
+        current_version: skillVersion,
+        latest_version: latestVersion
+      };
+    } catch {
+      return {
+        status: "check_failed",
+        skill_id: skillId,
+        current_version: skillVersion,
+        message: "暂无法检查最新版本，请稍后重试"
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  function assertSafeUpgradeRelativePath(rootDir, rawRel) {
+    const rel = String(rawRel || "").trim();
+    if (!rel || rel.startsWith("/") || rel.startsWith(".") || rel.includes("\\") || rel.includes("..")) {
+      throw Object.assign(new Error(`升级清单包含非法文件路径：${JSON.stringify(rawRel)}`), { code: "invalid_response" });
+    }
+    if (!/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(rel)) {
+      throw Object.assign(new Error(`升级清单包含不支持的文件路径：${JSON.stringify(rawRel)}`), { code: "invalid_response" });
+    }
+    const segments = rel.split("/");
+    if (segments.some((seg) => !seg || seg.startsWith(".") || seg === ".git" || seg === "node_modules")) {
+      throw Object.assign(new Error(`升级清单包含禁止覆盖的路径：${JSON.stringify(rawRel)}`), { code: "invalid_response" });
+    }
+    if (rel === RUNTIME_CONFIG_FILE || rel === "auth.json") {
+      throw Object.assign(new Error(`升级清单禁止覆盖本地配置文件：${rel}`), { code: "invalid_response" });
+    }
+    const target = path.resolve(rootDir, rel);
+    if (!target.startsWith(`${rootDir}${path.sep}`)) {
+      throw Object.assign(new Error(`升级文件路径越界：${rel}`), { code: "invalid_response" });
+    }
+    return { rel, target };
+  }
+
+  async function upgradeSkill({ force = false, fetchImpl = globalThis.fetch } = {}) {
+    if (!configDir || !skillId || !skillVersion || !skillRepository) {
+      throw Object.assign(new Error("当前技能缺少自动升级所需的元数据配置"), { code: "invalid_request" });
+    }
+    const rootDir = path.resolve(configDir);
+    const payload = await fetchJson(
+      endpoint(configuredAuthBaseUrl, `/api/desktop/v1/plugins/${encodeURIComponent(skillId)}`),
+      { method: "GET", timeoutMs: 15_000 },
+      fetchImpl
+    );
+    const item = payload?.item && typeof payload.item === "object" ? payload.item : payload;
+    const latestVersion = String(item?.version || "").trim().replace(/^v/i, "");
+    if (!parseSemver(latestVersion)) {
+      throw Object.assign(new Error("官方插件版本号无效，已中止升级"), { code: "invalid_response" });
+    }
+    const installPayload = item?.install_payload && typeof item.install_payload === "object" ? item.install_payload : {};
+    const repo = String(installPayload.repo || "").trim();
+    if (repo !== skillRepository) {
+      throw Object.assign(new Error("官方插件仓库与当前技能不匹配，已中止升级"), { code: "invalid_response" });
+    }
+    const ref = String(installPayload.ref || "").trim();
+    if (!/^v\d+\.\d+\.\d+$/.test(ref)) {
+      throw Object.assign(new Error("官方插件发布标签格式无效，已中止升级"), { code: "invalid_response" });
+    }
+    const rawFiles = Array.isArray(installPayload.files)
+      ? installPayload.files.map((f) => String(f || "").trim()).filter(Boolean)
+      : [];
+    if (!rawFiles.length || !rawFiles.includes("SKILL.md")) {
+      throw Object.assign(new Error("官方插件安装清单不完整，已中止升级"), { code: "invalid_response" });
+    }
+    const validatedFiles = [];
+    const seenRel = new Set();
+    for (const rawRel of rawFiles) {
+      const checked = assertSafeUpgradeRelativePath(rootDir, rawRel);
+      if (seenRel.has(checked.rel)) continue;
+      seenRel.add(checked.rel);
+      validatedFiles.push(checked);
+    }
+
+    const existingCache = await readUpdateCache();
+    if (!force && !isNewerVersion(latestVersion, skillVersion)) {
+      await writeUpdateCache({
+        ...existingCache,
+        [skillId]: { checked_at: now(), latest_version: latestVersion }
+      });
+      return {
+        status: "up_to_date",
+        skill_id: skillId,
+        current_version: skillVersion,
+        latest_version: latestVersion
+      };
+    }
+
+    const subPath = String(installPayload.path || "").trim().replace(/^\.\/?/, "").replace(/\/+$/, "");
+    if (subPath && (subPath.startsWith("/") || subPath.includes("..") || subPath.includes("\\"))) {
+      throw Object.assign(new Error("官方插件目录路径无效，已中止升级"), { code: "invalid_response" });
+    }
+    const preferMirror = configuredAuthBaseUrl === "https://xsai5.xyz";
+    const staged = [];
+    const sourcesUsed = new Set();
+
+    for (const fileInfo of validatedFiles) {
+      const repoPath = subPath ? `${subPath}/${fileInfo.rel}` : fileInfo.rel;
+      const mirrorUrl = `https://dl.xsai5.xyz/ghraw/${repo}/${ref}/${repoPath}`;
+      const rawUrl = `https://raw.githubusercontent.com/${repo}/${ref}/${repoPath}`;
+      const candidates = preferMirror
+        ? [{ source: "mirror", url: mirrorUrl }, { source: "github", url: rawUrl }]
+        : [{ source: "github", url: rawUrl }, { source: "mirror", url: mirrorUrl }];
+      let downloaded = null;
+      for (const candidate of candidates) {
+        try {
+          const response = await fetchImpl(candidate.url, {
+            method: "GET",
+            redirect: "error",
+            signal: AbortSignal.timeout(30_000)
+          });
+          if (!response?.ok) continue;
+          const bytes = Buffer.from(await response.arrayBuffer());
+          if (!bytes.length || bytes.length > 5 * 1024 * 1024) continue;
+          downloaded = { bytes, source: candidate.source };
+          break;
+        } catch {
+          // try fallback source
+        }
+      }
+      if (!downloaded) {
+        throw Object.assign(
+          new Error(`下载升级文件失败（${fileInfo.rel}），已保留本地原有文件未做修改`),
+          { code: "network_error" }
+        );
+      }
+      sourcesUsed.add(downloaded.source);
+      staged.push({ ...fileInfo, bytes: downloaded.bytes });
+    }
+
+    const tmpPaths = [];
+    try {
+      for (const entry of staged) {
+        await fs.mkdir(path.dirname(entry.target), { recursive: true });
+        const tmp = `${entry.target}.upgrade-tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+        tmpPaths.push(tmp);
+        await fs.writeFile(tmp, entry.bytes);
+        await fs.chmod(tmp, entry.rel.startsWith("scripts/") ? 0o755 : 0o644);
+        await fs.rename(tmp, entry.target);
+      }
+    } catch (error) {
+      await Promise.all(tmpPaths.map((p) => fs.rm(p, { force: true }).catch(() => {})));
+      throw Object.assign(new Error("写入升级文件失败，请检查目录权限或重新在星算助手注入"), { code: error?.code || "upgrade_write_failed" });
+    }
+
+    await writeUpdateCache({
+      ...existingCache,
+      [skillId]: { checked_at: now(), latest_version: latestVersion }
+    });
+
+    const usedSource = sourcesUsed.size === 1 ? [...sourcesUsed][0] : "mixed";
+    return {
+      status: "upgraded",
+      skill_id: skillId,
+      from_version: skillVersion,
+      to_version: latestVersion,
+      ref,
+      files_updated: staged.length,
+      files: staged.map((entry) => entry.rel),
+      source: usedSource,
+      release_url: `https://github.com/${repo}/releases/tag/${ref}`
+    };
+  }
+
   async function attachUpdateNotice(result, { fetchImpl = globalThis.fetch, force = false } = {}) {
     if (!force && fetchImpl !== globalThis.fetch) return result;
     const notice = await checkForUpdate({ fetchImpl, force });
@@ -887,12 +1149,15 @@ export function createExternalSkillRuntime({
     getAuthStatus,
     handleAuthCommand,
     checkForUpdate,
+    checkUpdateStatus,
+    upgradeSkill,
     attachUpdateNotice,
     isNewerVersion,
     normalizeAuthError,
     isFatalAuthError,
     isScopeError,
     parseScopes,
+    sanitizeErrorMessage,
     baseUrl: () => configuredBaseUrl,
     authBaseUrl: () => configuredAuthBaseUrl
   };

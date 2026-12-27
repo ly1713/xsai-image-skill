@@ -164,8 +164,8 @@ test("支持多张编辑参考图重复传参或逗号分隔", () => {
   assert.deepEqual(listEditInputFiles(comma), ["a.png", "b.png"]);
 });
 
-test("--n 必须是 1～8 的整数", () => {
-  for (const value of ["abc", "0", "9", "2.5", "-1"]) {
+test("--n 必须是 1～10 的整数", () => {
+  for (const value of ["abc", "0", "11", "2.5", "-1"]) {
     assert.throws(
       () => buildImageRequest({ prompt: "x", n: value }, { profiles: [] }),
       (error) => error.code === "invalid_request",
@@ -177,7 +177,7 @@ test("--n 必须是 1～8 的整数", () => {
 test("--n 合法值和缺省值都照常通过", () => {
   assert.equal(buildImageRequest({ prompt: "x" }, { profiles: [] }).n, 1);
   assert.equal(buildImageRequest({ prompt: "x", n: "3" }, { profiles: [] }).n, 3);
-  assert.equal(buildImageRequest({ prompt: "x", n: 8 }, { profiles: [] }).n, 8);
+  assert.equal(buildImageRequest({ prompt: "x", n: 10 }, { profiles: [] }).n, 10);
 });
 
 test("内部凭据参数一律拒绝", () => {
@@ -205,8 +205,21 @@ test("禁止向 prompt 拼接中文元指令，且透明底校验与新增参数
   assert.doesNotMatch(req.prompt, /模型专用制作约束/);
   assert.equal(req.background, "transparent");
   assert.equal(req.output_format, "png");
-  assert.equal(req.input_fidelity, "high");
-  assert.equal(req.aspect_ratio, "1:1");
+  assert.equal(req.input_fidelity, undefined);
+  assert.equal(req.aspect_ratio, undefined);
+
+  const editReq = buildImageRequest(
+    {
+      prompt: "Keep logo and change background",
+      model: "gpt-image-2.6",
+      background: "transparent",
+      "input-fidelity": "high",
+      "aspect-ratio": "1:1"
+    },
+    { profiles, operation: "edit" }
+  );
+  assert.equal(editReq.input_fidelity, "high");
+  assert.equal(editReq.aspect_ratio, undefined);
 
   assert.throws(
     () => buildImageRequest({ prompt: "x", background: "transparent", "output-format": "jpeg" }, { profiles }),
@@ -301,7 +314,8 @@ test("主站参考与可调用目录解析、过滤聊天模型、家族兜底�
   assert.ok(!ids.includes("claude-opus-5"), "聊天模型绝不能混入图像目录");
   assert.ok(ids.includes("gemini-3.1-flash-image"));
   assert.equal(resolveModelProfile("gpt-image-3", profiles).match, "family_fallback");
-  assert.equal(resolveModelProfile("gemini-nano-banana-3", profiles).match, "family_fallback");
+  assert.equal(resolveModelProfile("gemini-nano-banana-3", profiles).match, "exact");
+  assert.equal(resolveModelProfile("gemini-nano-banana-4", profiles).match, "family_fallback");
   assert.equal(resolveModelProfile("brandnew-art-x", profiles).match, "live_only");
 
   const markdown = formatCapabilitiesTable(catalog);
@@ -392,11 +406,12 @@ test("generate 与 edit 在自动模式下先拉实时能力卡再干净提交",
   }
 });
 
-test("plugin-catalog.json 安装文件清单完整且包含 catalog.mjs 与 model-profiles.json", () => {
+test("plugin-catalog.json 安装文件清单完整且包含 catalog.mjs、model-profiles.json 与 prompt-playbook.md", () => {
   const catalog = JSON.parse(fs.readFileSync(path.join(ROOT, "plugin-catalog.json"), "utf8"));
   const files = catalog?.install_payload?.files || [];
   assert.ok(files.includes("runtime/catalog.mjs"), "install_payload.files 必须包含 runtime/catalog.mjs");
   assert.ok(files.includes("references/model-profiles.json"));
+  assert.ok(files.includes("references/prompt-playbook.md"));
   for (const rel of files) {
     assert.ok(fs.existsSync(path.join(ROOT, rel)), `清单文件缺失: ${rel}`);
   }

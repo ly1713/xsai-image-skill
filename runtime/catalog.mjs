@@ -163,6 +163,19 @@ function parseMediaLimit(rawValues, description) {
   return null;
 }
 
+function collectOptionalControls(inputProfiles) {
+  if (!Array.isArray(inputProfiles)) return [];
+  const seen = new Set();
+  for (const profile of inputProfiles) {
+    if (!Array.isArray(profile?.optionalControls)) continue;
+    for (const control of profile.optionalControls) {
+      const name = String(control || "").trim();
+      if (name) seen.add(name);
+    }
+  }
+  return [...seen];
+}
+
 function parseTierBlock(tierName, lines) {
   const tableRows = parseMarkdownTable(lines);
   const parameters = [];
@@ -184,8 +197,24 @@ function parseTierBlock(tierName, lines) {
     });
   }
 
+  let input_profiles = [];
+  for (const match of lines.join("\n").matchAll(/```json\s*([\s\S]*?)```/gi)) {
+    try {
+      const parsed = JSON.parse(match[1].trim());
+      if (Array.isArray(parsed)) {
+        input_profiles = parsed;
+        break;
+      }
+    } catch {
+      // Ignore malformed code fences in docs
+    }
+  }
+  const optional_controls = collectOptionalControls(input_profiles);
+
   let resolution = null;
   let allowed_seconds = null;
+  let duration_fixed = false;
+  let duration_fixed_label = null;
   let aspect_ratios = null;
   let max_images = null;
   let max_videos = null;
@@ -198,6 +227,11 @@ function parseTierBlock(tierName, lines) {
     if (param.field === "resolution") {
       resolution = param.values && param.values !== "—" ? param.values : null;
     } else if (param.field === "seconds") {
+      if (/时长固定/.test(param.description)) {
+        duration_fixed = true;
+        const labelMatch = param.description.match(/时长固定\s*([^，,。；;]+)/);
+        duration_fixed_label = labelMatch ? labelMatch[1].trim() : null;
+      }
       allowed_seconds = parseAllowedSeconds(param.values);
     } else if (param.field === "aspect_ratio") {
       aspect_ratios = parseAspectRatios(param.values);
@@ -224,12 +258,15 @@ function parseTierBlock(tierName, lines) {
   if (/必须两个一起给|成对/.test(combinedNotes)) {
     first_last_frame_pair_required = true;
   }
-  const mutually_exclusive_with_references = /二选一|不能同时用/.test(combinedNotes);
+  const mutually_exclusive_with_references = /二选一|不能同时用/.test(combinedNotes)
+    || input_profiles.some((p) => p?.mutexWithReferences === true);
 
   return {
     tier: tierName,
     resolution,
     allowed_seconds,
+    duration_fixed,
+    duration_fixed_label,
     aspect_ratios,
     max_images,
     max_videos,
@@ -237,6 +274,8 @@ function parseTierBlock(tierName, lines) {
     supports_first_last_frame,
     first_last_frame_pair_required,
     mutually_exclusive_with_references,
+    input_profiles,
+    optional_controls,
     notes,
     parameters
   };
@@ -597,6 +636,163 @@ export function resolveModelProfile(modelId, profileDoc) {
   return { match: "live_only", profile: null };
 }
 
+function normalizeImageParameterDescriptor(rawParam) {
+  if (!rawParam || typeof rawParam !== "object") return null;
+  const name = String(rawParam.name || rawParam.field || "").trim();
+  if (!name) return null;
+  const min = rawParam.min !== undefined
+    ? Number(rawParam.min)
+    : rawParam.minItems !== undefined
+      ? Number(rawParam.minItems)
+      : undefined;
+  const max = rawParam.max !== undefined
+    ? Number(rawParam.max)
+    : rawParam.maxItems !== undefined
+      ? Number(rawParam.maxItems)
+      : undefined;
+  const valuesArray = Array.isArray(rawParam.values)
+    ? rawParam.values.map(String)
+    : Array.isArray(rawParam.enum)
+      ? rawParam.enum.map(String)
+      : undefined;
+  let valuesText = "";
+  if (valuesArray?.length) {
+    valuesText = valuesArray.join(" | ");
+  } else if ((rawParam.kind === "integer" || rawParam.kind === "array") && Number.isFinite(min) && Number.isFinite(max)) {
+    valuesText = `${rawParam.kind}:${min}..${max}`;
+  } else if (rawParam.kind) {
+    valuesText = String(rawParam.kind);
+  } else if (typeof rawParam.values === "string") {
+    valuesText = rawParam.values;
+  }
+  return {
+    field: name,
+    name,
+    required: Boolean(rawParam.required),
+    operations: Array.isArray(rawParam.operations) ? rawParam.operations.map(String) : null,
+    enforced: Boolean(rawParam.enforced),
+    ...(rawParam.kind ? { kind: String(rawParam.kind) } : (valuesArray?.length ? { kind: "enum" } : {})),
+    ...(valuesArray?.length ? { values: valuesArray } : {}),
+    values_text: valuesText,
+    ...(Number.isFinite(min) ? { min } : {}),
+    ...(Number.isFinite(max) ? { max } : {}),
+    ...(rawParam.default !== undefined ? { default: rawParam.default } : {}),
+    behavior: String(rawParam.behavior || rawParam.description || "").trim()
+  };
+}
+
+function extractImageParamShortcuts(parameters) {
+  const list = Array.isArray(parameters) ? parameters : [];
+  const shortcuts = {
+    supported_param_names: list.length ? [...new Set(list.map((p) => p.name || p.field).filter(Boolean))] : []
+  };
+  for (const param of list) {
+    const key = param.name || param.field;
+    if (key === "size" && Array.isArray(param.values) && param.values.length) {
+      shortcuts.sizes = param.values.slice();
+    } else if (key === "quality" && Array.isArray(param.values) && param.values.length) {
+      shortcuts.qualities = param.values.slice();
+    } else if (key === "output_format" && Array.isArray(param.values) && param.values.length) {
+      shortcuts.output_formats = param.values.slice();
+    } else if (key === "background" && Array.isArray(param.values) && param.values.length) {
+      shortcuts.backgrounds = param.values.slice();
+    } else if (key === "aspect_ratio" && Array.isArray(param.values) && param.values.length) {
+      shortcuts.aspect_ratios = param.values.slice();
+    } else if (key === "n" && Number.isFinite(param.max)) {
+      shortcuts.max_n = Number(param.max);
+    }
+  }
+  return shortcuts;
+}
+
+function extractVideoVariantTiers(variants) {
+  if (!Array.isArray(variants) || !variants.length) return [];
+  return variants.map((variant) => {
+    const key = String(variant?.key || "").trim();
+    const label = String(variant?.label || (key === "default" ? "标准" : key || "默认"));
+    const durationFixed = Boolean(variant?.duration?.fixed);
+    const allowedSeconds = Array.isArray(variant?.duration?.options) && variant.duration.options.length
+      ? variant.duration.options.map(Number).filter(Number.isFinite)
+      : null;
+    const aspectRatios = Array.isArray(variant?.aspectRatio) && variant.aspectRatio.length
+      ? variant.aspectRatio.map(String)
+      : null;
+    const hasRefs = Boolean(variant?.references && typeof variant.references === "object");
+    const inputProfiles = Array.isArray(variant?.inputProfiles) ? variant.inputProfiles : [];
+    const constraintNotes = Array.isArray(variant?.summary)
+      ? variant.summary.filter((line) => /二选一|必须|不能|需要同时|仅支持|不支持/.test(String(line))).map(String)
+      : [];
+    const notes = [
+      ...(Array.isArray(variant?.notes) ? variant.notes.map(String) : []),
+      ...constraintNotes
+    ];
+    return {
+      tier: label,
+      resolution: key && key !== "default" ? key : null,
+      available: variant?.available !== false,
+      price: variant?.price?.label ? String(variant.price.label) : null,
+      allowed_seconds: allowedSeconds,
+      duration_fixed: durationFixed,
+      duration_fixed_label: variant?.duration?.label ? String(variant.duration.label) : null,
+      aspect_ratios: aspectRatios,
+      max_images: hasRefs ? (variant.references.image ?? null) : null,
+      max_videos: hasRefs ? (variant.references.video ?? null) : null,
+      max_audios: hasRefs ? (variant.references.audio ?? null) : null,
+      supports_first_last_frame: hasRefs
+        ? Boolean(variant.firstLastFrame)
+        : (variant?.firstLastFrame ? true : null),
+      first_last_frame_pair_required: Boolean(variant?.firstLastFrame?.mustPair),
+      mutually_exclusive_with_references: Boolean(variant?.firstLastFrame?.mutexWithReferences)
+        || inputProfiles.some((p) => p?.mutexWithReferences === true),
+      input_profiles: inputProfiles,
+      optional_controls: collectOptionalControls(inputProfiles),
+      notes: [...new Set(notes)],
+      parameters: []
+    };
+  });
+}
+
+function extractFlatVideoTiers(rawItem) {
+  const resOptions = Array.isArray(rawItem?.resolution?.options) && rawItem.resolution.options.length
+    ? rawItem.resolution.options.map(String)
+    : [null];
+  const durationFixed = Boolean(rawItem?.duration?.fixed);
+  const allowedSeconds = Array.isArray(rawItem?.duration?.options) && rawItem.duration.options.length
+    ? rawItem.duration.options.map(Number).filter(Number.isFinite)
+    : null;
+  const aspectRatios = Array.isArray(rawItem?.aspectRatio?.options) && rawItem.aspectRatio.options.length
+    ? rawItem.aspectRatio.options.map(String)
+    : null;
+  const ref = rawItem?.reference && typeof rawItem.reference === "object" ? rawItem.reference : null;
+  const maxFor = (node) => {
+    if (!node || typeof node !== "object") return null;
+    if (node.supported === false) return 0;
+    return Number.isFinite(Number(node.max)) ? Number(node.max) : null;
+  };
+  const flf = ref?.firstLastFrame && typeof ref.firstLastFrame === "object" ? ref.firstLastFrame : null;
+  const notes = Array.isArray(rawItem?.rules) ? rawItem.rules.map(String) : [];
+  return resOptions.map((res) => ({
+    tier: res || "默认",
+    resolution: res,
+    available: rawItem?.available !== false,
+    price: null,
+    allowed_seconds: allowedSeconds,
+    duration_fixed: durationFixed,
+    duration_fixed_label: rawItem?.duration?.label ? String(rawItem.duration.label) : null,
+    aspect_ratios: aspectRatios,
+    max_images: maxFor(ref?.images),
+    max_videos: maxFor(ref?.videos),
+    max_audios: maxFor(ref?.audios),
+    supports_first_last_frame: flf ? Boolean(flf.supported) : null,
+    first_last_frame_pair_required: Boolean(flf?.mustPair),
+    mutually_exclusive_with_references: notes.some((line) => /不能同时|二选一/.test(line)),
+    input_profiles: [],
+    optional_controls: [],
+    notes,
+    parameters: []
+  }));
+}
+
 /**
  * Defensively extract capability fields from a single Relay /v1/{media}/capabilities entry
  * regardless of minor schema naming differences.
@@ -607,14 +803,38 @@ export function extractRelayCapabilityHints(rawItem) {
   const hints = { id };
 
   if (rawItem.available !== undefined) hints.available = rawItem.available !== false;
-  if (rawItem.display_name || rawItem.name) hints.display_name = String(rawItem.display_name || rawItem.name);
+  if (rawItem.display_name || rawItem.displayName || rawItem.name) {
+    hints.display_name = String(rawItem.display_name || rawItem.displayName || rawItem.name);
+  }
   if (rawItem.provider || rawItem.owned_by) hints.provider = String(rawItem.provider || rawItem.owned_by);
   if (rawItem.pricing !== undefined || rawItem.price !== undefined) hints.pricing = rawItem.pricing ?? rawItem.price;
+  if (rawItem.billing_mode || rawItem.billingMode) {
+    hints.billing_mode = String(rawItem.billing_mode || rawItem.billingMode);
+  }
+  if (rawItem.typical_seconds || rawItem.typicalSeconds) {
+    hints.typical_seconds = rawItem.typical_seconds || rawItem.typicalSeconds;
+  }
+  if (Array.isArray(rawItem.operations)) {
+    hints.operations = rawItem.operations.map(String);
+    if (hints.operations.includes("edit") && rawItem.supports_edit === undefined) {
+      hints.supports_edit = true;
+    }
+  }
   if (Array.isArray(rawItem.endpoints)) hints.endpoints = rawItem.endpoints;
-  if (Array.isArray(rawItem.parameters) || (rawItem.parameters && typeof rawItem.parameters === "object")) {
+  if (Array.isArray(rawItem.parameters)) {
+    const normalized = rawItem.parameters.map(normalizeImageParameterDescriptor).filter(Boolean);
+    hints.parameters = normalized;
+    Object.assign(hints, extractImageParamShortcuts(normalized));
+  } else if (rawItem.parameters && typeof rawItem.parameters === "object") {
     hints.parameters = rawItem.parameters;
   }
-  if (Array.isArray(rawItem.tiers)) hints.tiers = rawItem.tiers;
+  if (Array.isArray(rawItem.variants) && rawItem.variants.length) {
+    hints.tiers = extractVideoVariantTiers(rawItem.variants);
+  } else if (Array.isArray(rawItem.tiers) && rawItem.tiers.length) {
+    hints.tiers = rawItem.tiers;
+  } else if (rawItem.duration || rawItem.reference || rawItem.resolution?.options || rawItem.aspectRatio?.options) {
+    hints.tiers = extractFlatVideoTiers(rawItem);
+  }
   if (Array.isArray(rawItem.resolutions)) hints.resolutions = rawItem.resolutions;
   if (Array.isArray(rawItem.sizes)) hints.sizes = rawItem.sizes;
   if (Array.isArray(rawItem.aspect_ratios)) hints.aspect_ratios = rawItem.aspect_ratios;
@@ -624,7 +844,9 @@ export function extractRelayCapabilityHints(rawItem) {
   if (rawItem.supports_edit !== undefined) hints.supports_edit = Boolean(rawItem.supports_edit);
   if (rawItem.supports_mask !== undefined) hints.supports_mask = Boolean(rawItem.supports_mask);
   if (rawItem.supports_transparent !== undefined) hints.supports_transparent = Boolean(rawItem.supports_transparent);
-  else if (Array.isArray(rawItem.backgrounds)) {
+  else if (rawItem.supportsTransparentBackground !== undefined) {
+    hints.supports_transparent = Boolean(rawItem.supportsTransparentBackground);
+  } else if (Array.isArray(rawItem.backgrounds)) {
     hints.supports_transparent = rawItem.backgrounds.includes("transparent");
   }
   if (rawItem.supports_audio !== undefined) hints.supports_audio = Boolean(rawItem.supports_audio);
@@ -663,11 +885,11 @@ function isModelForMediaType(item, mediaType, knownIds, apiModelsAllMap) {
   }
 
   if (mediaType === "image") {
-    return /(gpt-image|dall-e|imagen|flux|seedream|grok-imagine-image|flash-image|nano-banana|recraft|ideogram|midjourney)/i.test(id)
+    return /(gpt-image|dall-e|imagen|flux|seedream|qwen[-_]?image|grok-imagine-image|flash-image|nano-?banana|gemini-nano-banana|recraft|ideogram|midjourney)/i.test(id)
       && !/video/i.test(id);
   }
   if (mediaType === "video") {
-    return /(seedance|minimax-h|hailuo|omni|veo|sora|kling|runway|luma|pika|vidu|grok-imagine-video)/i.test(id);
+    return /(seedance|minimax-h|hailuo|omni|veo|sora|kling|happywan|muse-video|wan[-_0-9]|runway|luma|pika|vidu|grok-imagine-video)/i.test(id);
   }
   return false;
 }
@@ -799,7 +1021,7 @@ export function mergeMediaCatalog({
       (Array.isArray(relayHints.endpoints) && relayHints.endpoints.length ? relayHints.endpoints : null) ||
       (Array.isArray(refModel?.endpoints) && refModel.endpoints.length ? refModel.endpoints : null) ||
       (mediaType === "image"
-        ? apiModel?.capabilities_zh?.includes("图片编辑")
+        ? (relayHints.operations?.includes("edit") || apiModel?.capabilities_zh?.includes("图片编辑"))
           ? ["POST /v1/images/generations", "POST /v1/images/edits", "POST /v1/images/jobs"]
           : ["POST /v1/images/generations", "POST /v1/images/jobs"]
         : ["POST /v1/videos", "GET /v1/videos/{id}"]);
@@ -819,11 +1041,33 @@ export function mergeMediaCatalog({
     };
 
     if (mediaType === "image") {
-      entry.parameters = Array.isArray(refModel?.parameters)
-        ? refModel.parameters
-        : Array.isArray(relayHints.parameters)
-          ? relayHints.parameters
-          : [];
+      const refParams = Array.isArray(refModel?.parameters)
+        ? refModel.parameters.map(normalizeImageParameterDescriptor).filter(Boolean)
+        : [];
+      const refParamMap = new Map(refParams.map((p) => [p.name, p]));
+      let mergedParams;
+      if (Array.isArray(relayHints.parameters) && relayHints.parameters.length) {
+        mergedParams = relayHints.parameters.map((param) => {
+          const refMatch = refParamMap.get(param.name);
+          if (!refMatch) return param;
+          return {
+            ...param,
+            behavior: param.behavior || refMatch.behavior || (param.enforced ? "严格生效" : "按能力卡透传"),
+            values_text: param.values_text || refMatch.values_text || ""
+          };
+        });
+      } else {
+        mergedParams = refParams;
+      }
+      entry.parameters = mergedParams;
+      const shortcuts = extractImageParamShortcuts(mergedParams);
+      entry.supported_param_names = shortcuts.supported_param_names;
+      if (relayHints.sizes || shortcuts.sizes) entry.sizes = relayHints.sizes || shortcuts.sizes;
+      if (relayHints.qualities || shortcuts.qualities) entry.qualities = relayHints.qualities || shortcuts.qualities;
+      if (relayHints.output_formats || shortcuts.output_formats) entry.output_formats = relayHints.output_formats || shortcuts.output_formats;
+      if (relayHints.backgrounds || shortcuts.backgrounds) entry.backgrounds = relayHints.backgrounds || shortcuts.backgrounds;
+      if (relayHints.aspect_ratios || shortcuts.aspect_ratios) entry.aspect_ratios = relayHints.aspect_ratios || shortcuts.aspect_ratios;
+      if (relayHints.max_n !== undefined || shortcuts.max_n !== undefined) entry.max_n = relayHints.max_n ?? shortcuts.max_n;
       entry.supports_edit =
         relayHints.supports_edit ??
         refModel?.supports_edit ??
@@ -831,11 +1075,10 @@ export function mergeMediaCatalog({
       entry.supports_mask = relayHints.supports_mask ?? false;
       entry.supports_transparent =
         relayHints.supports_transparent ??
+        (Array.isArray(entry.backgrounds) ? entry.backgrounds.includes("transparent") : undefined) ??
         refModel?.supports_transparent ??
         profile?.routing_signals?.supports_transparent ??
         null;
-      if (relayHints.sizes) entry.sizes = relayHints.sizes;
-      if (relayHints.aspect_ratios) entry.aspect_ratios = relayHints.aspect_ratios;
     } else {
       let tiers = Array.isArray(relayHints.tiers) && relayHints.tiers.length
         ? relayHints.tiers
@@ -860,6 +1103,8 @@ export function mergeMediaCatalog({
           allowed_seconds: Array.isArray(relayHints.allowed_seconds)
             ? relayHints.allowed_seconds.map(Number).filter(Number.isFinite)
             : null,
+          duration_fixed: false,
+          duration_fixed_label: null,
           aspect_ratios: Array.isArray(relayHints.aspect_ratios) ? relayHints.aspect_ratios.map(String) : null,
           max_images: relayHints.max_images ?? null,
           max_videos: relayHints.max_videos ?? null,
@@ -867,6 +1112,8 @@ export function mergeMediaCatalog({
           supports_first_last_frame: relayHints.supports_first_last_frame ?? null,
           first_last_frame_pair_required: false,
           mutually_exclusive_with_references: false,
+          input_profiles: [],
+          optional_controls: [],
           notes: [],
           parameters: []
         }));
@@ -874,15 +1121,26 @@ export function mergeMediaCatalog({
       entry.tiers = tiers;
       entry.tier_names = tiers.map((t) => t.tier);
       entry.seconds_summary = formatSecondsRange(tiers);
+      entry.has_fixed_duration_only = tiers.length > 0 && tiers.every((t) => t.duration_fixed === true);
+      entry.optional_controls = [...new Set(tiers.flatMap((t) => (Array.isArray(t.optional_controls) ? t.optional_controls : [])))];
+      if (relayHints.billing_mode) entry.billing_mode = relayHints.billing_mode;
+      if (relayHints.typical_seconds) entry.typical_seconds = relayHints.typical_seconds;
+      const anyAudioMeasured = tiers.some((t) => t.max_audios !== null && t.max_audios !== undefined);
       entry.supports_audio_reference =
         relayHints.max_audios !== undefined
           ? relayHints.max_audios > 0
           : relayHints.supports_audio !== undefined
             ? relayHints.supports_audio
-            : tiers.some((t) => (t.max_audios ?? 0) > 0) || (tiers.length ? false : null);
+            : tiers.some((t) => (t.max_audios ?? 0) > 0)
+              ? true
+              : anyAudioMeasured
+                ? false
+                : null;
+      const anyFlfTrue = tiers.some((t) => t.supports_first_last_frame === true);
+      const anyFlfMeasured = tiers.some((t) => t.supports_first_last_frame !== null && t.supports_first_last_frame !== undefined);
       entry.supports_first_last_frame =
         relayHints.supports_first_last_frame ??
-        (tiers.length ? tiers.some((t) => t.supports_first_last_frame === true) : null);
+        (anyFlfTrue ? true : anyFlfMeasured ? false : null);
     }
 
     return entry;
@@ -981,15 +1239,19 @@ export function formatCapabilitiesTable(catalog) {
     lines.push("| --- | --- | --- | --- |");
     lines.push("| `--prompt` | `prompt` *(必填)* | `generate` / `edit` | 按模型官方结构写好的提示词（原样直达模型） |");
     lines.push("| `--model` | `model` | `generate` / `edit` | 省略或 `auto` 时按实时能力与特长自动选型 |");
-    lines.push("| `--n` | `n` | `generate` / `edit` | `1..8` 整数，直接决定扣费张数 |");
-    lines.push("| `--size` | `size` | `generate` / `edit` | 尺寸（如 `1024x1024`），视模型是否严格遵守 |");
-    lines.push("| `--aspect-ratio` | `aspect_ratio` | `generate` / `edit` | 画幅比例（按具体模型支持情况透传） |");
-    lines.push("| `--quality` | `quality` | `generate` / `edit` | `auto` / `low` / `medium` / `high` / `standard` / `hd` |");
+    lines.push("| `--n` | `n` | `generate` / `edit` | `1..10` 整数（按模型上限校验），直接决定扣费张数 |");
+    lines.push("| `--size` | `size` | `generate` / `edit` | 尺寸（如 `1024x1024` 或 `16:9`），按实时能力卡校验 |");
+    lines.push("| `--aspect-ratio` | 映射为 `size`（仅明确支持时透传 `aspect_ratio`） | `generate` / `edit` | 画幅比例，自动映射为当前模型合法 `size`，避免误发 400 |");
+    lines.push("| `--quality` | `quality` | `generate` / `edit` | 按模型自动对齐（如 `low/medium/high` 或 `1k/2k/4k/8k`） |");
     lines.push("| `--background` | `background` | `generate` / `edit` | `auto` / `transparent` / `opaque`（透明底需配 `png`/`webp`） |");
     lines.push("| `--output-format` | `output_format` | `generate` / `edit` | `png` / `jpeg` / `webp` |");
-    lines.push("| `--input-fidelity` | `input_fidelity` | `generate` / `edit` | `low` / `high`（图生图原图保真度） |");
+    lines.push("| `--input-fidelity` | `input_fidelity` | `edit` | `low` / `high`（仅图生图原图保真度） |");
+    lines.push("| `--thinking-level` | `thinking_level` | `generate` / `edit` | 仅声明支持的模型（如 `gemini-nano-banana-3`: `minimal/medium/high`） |");
+    lines.push("| `--layer` / `--layer-max-count` | `layer` / `layer_max_count` | `generate` / `edit` | 仅声明支持的模型（图层拆解 `1..6`） |");
+    lines.push("| `--extra-param` | 自定义声明字段 | `generate` / `edit` | `key=value`（可重复），用于透传模型新声明字段 |");
     lines.push("| `--input` / `--image` | `image[]` | `edit` | 本地图片路径（可多次传入或逗号分隔多张参考图） |");
-    lines.push("| `--async` | `POST /v1/images/jobs` | `generate` | 异步任务（绕开同步 30 秒超时） |");
+    lines.push("| `--async` / `--wait` / `--timeout` / `--initial-delay` | `POST /v1/images/jobs` + 轮询 | `generate` / `edit` | 异步任务，加 `--wait` 自动轮询；超时不重投 |");
+    lines.push("| `--output` | 本地落盘路径 | `generate` / `edit` / `watch` / `download` | 一步保存 `url` 或 `b64_json` 结果到本地（支持多图编号） |");
 
     for (const m of models) {
       lines.push("");
@@ -1000,7 +1262,10 @@ export function formatCapabilitiesTable(catalog) {
         lines.push("| API 字段 | 必填 | 取值 | 站点生效说明 |");
         lines.push("| --- | --- | --- | --- |");
         for (const p of m.parameters) {
-          lines.push(`| \`${escapeCell(p.field)}\` | ${p.required ? "是" : "否"} | ${escapeCell(p.values)} | ${escapeCell(p.behavior || p.description)} |`);
+          const fieldName = p.field || p.name || "";
+          const valuesStr = p.values_text || (Array.isArray(p.values) ? p.values.join(" | ") : p.values) || "—";
+          const behaviorStr = p.behavior || p.description || (p.enforced ? "严格生效" : "按能力卡透传");
+          lines.push(`| \`${escapeCell(fieldName)}\` | ${p.required ? "是" : "否"} | ${escapeCell(valuesStr)} | ${escapeCell(behaviorStr)} |`);
         }
       } else {
         lines.push("- 参数表：主站参数参考暂未单列该模型字段，按实时能力卡与兼容端点参数提交。");
@@ -1037,11 +1302,21 @@ export function formatCapabilitiesTable(catalog) {
     lines.push("| `--videos` | `videos` | `create` | 参考视频（本地路径先传 `/v1/files`，上限按档位） |");
     lines.push("| `--audios` | `audios` | `create` | 参考音频（本地路径先传 `/v1/files`，注意 `omni` 不支持） |");
     lines.push("| `--first-frame` / `--last-frame` | `first_image_url` / `last_image_url` | `create` | 首尾帧（部分模型/档位不支持，或与参考素材互斥） |");
+    lines.push("| `--generate-audio`（兼容 `--audio`） | `generate_audio` | `create` | 布尔字面量，仅部分档位支持 |");
+    lines.push("| `--seed` | `seed` | `create` | 整数随机种子，仅部分档位支持 |");
+    lines.push("| `--negative-prompt` | `negative_prompt` | `create` | 负向提示词（按模型档位支持） |");
+    lines.push("| `--camera-movement` | `camera_movement` | `create` | 运镜控制（如 `muse-video-*`） |");
+    lines.push("| `--style` / `--style-preset` / `--custom-style` | 同名下划线字段 | `create` | 风格预设与自定义风格（按模型档位支持） |");
+    lines.push("| `--skill-preset` / `--custom-skill` | 同名下划线字段 | `create` | 调度技能预设（按模型档位支持） |");
+    lines.push("| `--mute-voice` / `--prompt-extend` / `--watermark` | 同名下划线字段 | `create` | 布尔控制项（按模型档位支持） |");
+    lines.push("| `--previous-video` | `previous_video` | `create` | 续写源视频（仅允许公网 `https://` 地址） |");
+    lines.push("| `--extra-param` | 自定义声明字段 | `create` | `key=value`（可重复），透传新声明控制参数 |");
+    lines.push("| `--output` | 本地落盘路径 | `create --wait` / `watch` / `download` | 完成后一步下载视频到本地 |");
 
     lines.push("");
     lines.push("### 全模型分档位实时参数表");
     lines.push("");
-    lines.push("| 模型 ID | 档位 | `resolution` 传值 | 允许 `seconds` | 画幅 `aspect_ratio` | `images` 上限 | `videos` 上限 | `audios` 上限 | 首尾帧 | 档位特殊约束 |");
+    lines.push("| 模型 ID | 档位 | `resolution` 传值 | 允许 `seconds` | 画幅 `aspect_ratio` | `images` 上限 | `videos` 上限 | `audios` 上限 | 首尾帧 | 可选控制项 / 特殊约束 |");
     lines.push("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
 
     for (const m of models) {
@@ -1051,23 +1326,36 @@ export function formatCapabilitiesTable(catalog) {
       }
       for (const t of m.tiers) {
         const resVal = t.resolution ? `\`${t.resolution}\`` : "不传";
-        const secStr = formatSecondsCompact(t.allowed_seconds);
+        const secStr = t.duration_fixed
+          ? `固定 ${t.duration_fixed_label || "不可调"}`
+          : formatSecondsCompact(t.allowed_seconds);
         const ratios = Array.isArray(t.aspect_ratios) ? t.aspect_ratios.join("/") : "—";
         const imgMax = t.max_images === 0 ? "不支持" : t.max_images ?? "—";
         const vidMax = t.max_videos === 0 ? "不支持" : t.max_videos ?? "—";
         const audMax = t.max_audios === 0 ? "不支持" : t.max_audios ?? "—";
+        const profiles = Array.isArray(t.input_profiles) ? t.input_profiles : [];
+        const onlyFirstFrame = profiles.length > 0 && profiles.every((p) => p?.frames === "first" || p?.frames === "none") && profiles.some((p) => p?.frames === "first");
         const flf = t.supports_first_last_frame === false
           ? "不支持"
-          : t.first_last_frame_pair_required
-            ? "支持（需成对）"
-            : t.supports_first_last_frame === true
-              ? "支持"
-              : "—";
-        const noteText = t.notes?.length
-          ? t.notes.join("；")
-          : t.mutually_exclusive_with_references
-            ? "首尾帧与参考素材二选一"
-            : "—";
+          : onlyFirstFrame
+            ? "仅支持首帧"
+            : t.first_last_frame_pair_required
+              ? "支持（需成对）"
+              : t.supports_first_last_frame === true
+                ? "支持"
+                : "—";
+        const extraBits = [];
+        if (t.price) extraBits.push(t.price);
+        if (Array.isArray(t.optional_controls) && t.optional_controls.length) {
+          extraBits.push(`控制:${t.optional_controls.join(",")}`);
+        }
+        const totalLimits = [...new Set(profiles.map((p) => Number(p?.totalItemsMax)).filter((n) => Number.isFinite(n) && n > 0))];
+        if (totalLimits.length) extraBits.push(`素材总数≤${Math.max(...totalLimits)}`);
+        if (profiles.some((p) => p?.audioRequiresVisual)) extraBits.push("音频须配图或视频");
+        if (profiles.some((p) => p?.audioRequiresVideo)) extraBits.push("音频须配视频");
+        if (t.notes?.length) extraBits.push(...t.notes);
+        else if (t.mutually_exclusive_with_references) extraBits.push("首尾帧与参考素材二选一");
+        const noteText = extraBits.length ? extraBits.join("；") : "—";
         lines.push(
           `| \`${escapeCell(m.id)}\` | ${escapeCell(t.tier)} | ${escapeCell(resVal)} | ${escapeCell(secStr)} | ${escapeCell(ratios)} | ${escapeCell(imgMax)} | ${escapeCell(vidMax)} | ${escapeCell(audMax)} | ${escapeCell(flf)} | ${escapeCell(noteText)} |`
         );
